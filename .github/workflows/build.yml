@@ -33,6 +33,10 @@ jobs:
         continue-on-error: true
         run: cargo test test_optimize_images -- --nocapture && cargo test test_hivetoons -- --nocapture || true
 
+      - name: Run Magus unit & live tests
+        continue-on-error: true
+        run: cargo test test_magus -- --include-ignored --nocapture
+
       - name: Build native binary
         if: steps.cache-bin.outputs.cache-hit != 'true'
         run: |
