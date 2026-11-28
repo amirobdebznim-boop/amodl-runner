@@ -1281,31 +1281,22 @@ except Exception as e:
     None
 }
 
-async fn extract_html_pages(
+async fn fetch_html_resilient(
     client: &Client,
-    mut chapter_url: String,
-    manifest: Option<&Value>,
-) -> Result<Vec<PageItem>, AppError> {
-    if let Some(m) = manifest {
-        if m.pointer("/config/pagesApi").is_some() {
-            let api_pages = extract_pages_api(client, &chapter_url, m).await;
-            if !api_pages.is_empty() {
-                return Ok(api_pages);
-            }
-        }
-    }
-
+    chapter_url: &mut String,
+    referer: &str,
+) -> Result<String, AppError> {
     let mut html_text = String::new();
     if let Ok(res) = client
-        .get(&chapter_url)
+        .get(chapter_url.as_str())
         .header("User-Agent", USER_AGENT)
-        .header("Referer", &chapter_url)
+        .header("Referer", referer)
         .timeout(Duration::from_secs(25))
         .send()
         .await
     {
         if res.status().is_success() {
-            chapter_url = res.url().to_string();
+            *chapter_url = res.url().to_string();
             html_text = res.text().await.unwrap_or_default();
         } else if res.status().as_u16() == 403 || res.status().as_u16() == 503 {
             let body = res.text().await.unwrap_or_default();
@@ -1318,7 +1309,7 @@ async fn extract_html_pages(
     // shortcut: uses system curl binary as fallback instead of Python curl_cffi Chrome JA3 impersonation, upgrade to `rquest` crate if strict JA3 spoofing is needed.
     if html_text.is_empty() {
         if let Ok(out) = Command::new("curl")
-            .args(["-sSL", "--max-time", "25", "-A", USER_AGENT, &chapter_url])
+            .args(["-sSL", "--max-time", "25", "-A", USER_AGENT, chapter_url.as_str()])
             .output()
             .await
         {
@@ -1330,7 +1321,7 @@ async fn extract_html_pages(
     }
 
     if html_text.is_empty() || is_cloudflare_challenge(&html_text) {
-        if let Some(cffi_html) = fetch_html_via_cffi(&chapter_url).await {
+        if let Some(cffi_html) = fetch_html_via_cffi(chapter_url.as_str()).await {
             html_text = cffi_html;
         }
     }
@@ -1349,6 +1340,26 @@ async fn extract_html_pages(
         };
         return Err(AppError::CloudflareBlocked(msg));
     }
+
+    Ok(html_text)
+}
+
+async fn extract_html_pages(
+    client: &Client,
+    mut chapter_url: String,
+    manifest: Option<&Value>,
+) -> Result<Vec<PageItem>, AppError> {
+    if let Some(m) = manifest {
+        if m.pointer("/config/pagesApi").is_some() {
+            let api_pages = extract_pages_api(client, &chapter_url, m).await;
+            if !api_pages.is_empty() {
+                return Ok(api_pages);
+            }
+        }
+    }
+
+    let referer = chapter_url.clone();
+    let html_text = fetch_html_resilient(client, &mut chapter_url, &referer).await?;
 
     if html_text.contains(r#""isRedacted":true"#)
         || html_text.contains(r#"\"isRedacted\":true"#)
@@ -2213,6 +2224,57 @@ async fn extract_acqq_pages(client: &Client, chapter_url: &str) -> Result<Vec<Pa
     Ok(vec![])
 }
 
+fn parse_magus_pages(html: &str, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let doc = Html::parse_document(html);
+    let mut urls = Vec::new();
+    if let Ok(sel) = Selector::parse(
+        "img[data-reader-page-image], [data-reader-page-image] img, img[data-reader-index]",
+    ) {
+        let attrs = ["src", "data-src", "data-original-src", "data-original", "data-lazy-src"];
+        for img in doc.select(&sel) {
+            let v = img.value();
+            let raw = attrs
+                .iter()
+                .find_map(|a| v.attr(a).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("data:")));
+            if let Some(u) = raw {
+                let full = resolve_url(chapter_url, u);
+                if !AD_IMG_RE.is_match(&full) && !FEAT_RE.is_match(&full) {
+                    urls.push(full);
+                }
+            }
+        }
+    }
+    let deduped = dedup_strings(urls);
+    if !deduped.is_empty() {
+        return Ok(deduped.into_iter().map(PageItem::Single).collect());
+    }
+
+    let is_ts_locked = [
+        "isLocked:!0",
+        "isLocked:true",
+        "isLockedByCoins:!0",
+        "isPermanentlyLocked:!0",
+        "isShortLinkLocked:!0",
+        "isAccessible:!1",
+    ]
+    .iter()
+    .any(|pat| html.contains(pat));
+    let clean_html = SCRIPT_STYLE_RX.replace_all(html, "");
+    if is_ts_locked || LOCK_RE.is_match(&clean_html) {
+        return Err(AppError::ChapterLocked(
+            "این چپتر قفل/پولی (نیازمند سکه در Magus Manga) است و هنوز رایگان نشده است.".to_string(),
+        ));
+    }
+
+    Ok(vec![])
+}
+
+async fn extract_magus_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let mut target = chapter_url.to_string();
+    let html = fetch_html_resilient(client, &mut target, "https://magustoon.org/").await?;
+    parse_magus_pages(&html, &target)
+}
+
 async fn get_chapter_page_urls(
     client: &Client,
     chapter_url: &str,
@@ -2222,6 +2284,13 @@ async fn get_chapter_page_urls(
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
         .unwrap_or_default();
+
+    if host == "magustoon.org" || host.ends_with(".magustoon.org") {
+        let pages = extract_magus_pages(client, chapter_url).await?;
+        if !pages.is_empty() {
+            return Ok(pages);
+        }
+    }
 
     if host.contains("ac.qq.com") {
         return extract_acqq_pages(client, chapter_url).await;
@@ -2545,6 +2614,8 @@ async fn fetch_image_bytes(client: &Client, url: &str, referer: &str) -> Option<
         "https://hivetoons.org/"
     } else if url.contains("acimg.cn") {
         "https://ac.qq.com/"
+    } else if url.contains("magustoon.org") {
+        "https://magustoon.org/"
     } else {
         referer
     };
@@ -4268,6 +4339,52 @@ mod tests {
             panic!("Expected single page URL");
         };
         let bytes = fetch_image_bytes(&client, first_img, url11).await.expect("image fetch");
+        assert!(bytes.len() > 1000 && detect_image_ext(&bytes).is_some());
+    }
+
+    #[test]
+    fn test_magus_parse_free_and_locked() {
+        let free_html = r#"<html><body>
+            <img src="https://media.magustoon.org/upload/chapter/featured/thumb.jpg" alt="Chapter Cover"/>
+            <img src="https://media.magustoon.org/upload/series/gimme-that-pacifier/page-0001.png" data-reader-page-image="true" data-reader-index="0"/>
+            <img src="/upload/series/gimme-that-pacifier/page-0002.jpg" data-reader-page-image="true" data-reader-index="1"/>
+        </body></html>"#;
+        let pages = parse_magus_pages(
+            free_html,
+            "https://magustoon.org/series/gimme-that-pacifier!/chapter-148",
+        )
+        .unwrap();
+        assert_eq!(
+            pages,
+            vec![
+                PageItem::Single("https://media.magustoon.org/upload/series/gimme-that-pacifier/page-0001.png".to_string()),
+                PageItem::Single("https://magustoon.org/upload/series/gimme-that-pacifier/page-0002.jpg".to_string()),
+            ]
+        );
+
+        let locked_html = r#"<html><body>
+            <img src="https://media.magustoon.org/upload/chapter/featured/thumb.jpg" alt="Chapter Cover"/>
+            <span>Locked Chapter</span>
+            <script>$R[49]={id:21059,isLocked:!0,isAccessible:!1,isLockedByCoins:!0};</script>
+        </body></html>"#;
+        assert!(matches!(
+            parse_magus_pages(locked_html, "https://magustoon.org/series/s/chapter-222"),
+            Err(AppError::ChapterLocked(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_magus_extract_live() {
+        let client = Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let url = "https://magustoon.org/series/gimme-that-pacifier!/chapter-148";
+        let pages = get_chapter_page_urls(&client, url, tmp.path()).await.unwrap();
+        assert!(pages.len() >= 8, "Expected >=8 pages for ch 148, got {}", pages.len());
+        let PageItem::Single(first_img) = &pages[0] else {
+            panic!("Expected single page URL");
+        };
+        let bytes = fetch_image_bytes(&client, first_img, url).await.expect("image fetch");
         assert!(bytes.len() > 1000 && detect_image_ext(&bytes).is_some());
     }
 }
