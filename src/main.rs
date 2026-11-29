@@ -2269,6 +2269,223 @@ fn parse_magus_pages(html: &str, chapter_url: &str) -> Result<Vec<PageItem>, App
     Ok(vec![])
 }
 
+fn mangahub_random_key() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0x1234_5678_9abc_def0);
+    format!("{:032x}", nanos ^ 0x9e37_79b9_7f4a_7c15_u128)
+}
+
+fn extract_mangahub_chapter_ref(chapter_url: &str) -> Option<(String, String)> {
+    let u = Url::parse(chapter_url.trim()).ok()?;
+    let mut segs = u.path_segments()?;
+    let (Some("chapter"), Some(slug), Some(ch_seg)) = (segs.next(), segs.next(), segs.next())
+    else {
+        return None;
+    };
+    let num_str = ch_seg.strip_prefix("chapter-").unwrap_or(ch_seg);
+    let num: f64 = num_str.parse().ok()?;
+    let clean_num = if (num - num.trunc()).abs() < f64::EPSILON {
+        format!("{}", num as i64)
+    } else {
+        num.to_string()
+    };
+    Some((slug.to_string(), clean_num))
+}
+
+fn parse_mangahub_pages_json(pages_str: &str) -> Result<Vec<PageItem>, AppError> {
+    let val: serde_json::Value = serde_json::from_str(pages_str)
+        .map_err(|e| AppError::Other(format!("MangaHub invalid pages JSON: {e}")))?;
+    let paths: Vec<String> = match val {
+        serde_json::Value::Object(map) => {
+            if let (Some(serde_json::Value::String(prefix)), Some(serde_json::Value::Array(items))) =
+                (map.get("p"), map.get("i"))
+            {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| format!("{prefix}{s}")))
+                    .collect()
+            } else {
+                map.values()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            }
+        }
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    Ok(paths
+        .into_iter()
+        .map(|p| {
+            let url = if p.starts_with("http://") || p.starts_with("https://") {
+                p
+            } else {
+                format!("https://imgx.mghcdn.com/{}", p.trim_start_matches('/'))
+            };
+            PageItem::Single(url)
+        })
+        .collect())
+}
+
+fn decrypt_mangahub_pages_json(
+    pages: &str,
+    crypto_val: &serde_json::Value,
+) -> Result<String, AppError> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    let decode = |s: &str| -> Result<Vec<u8>, AppError> {
+        URL_SAFE_NO_PAD
+            .decode(s.trim_end_matches('='))
+            .map_err(|e| AppError::Other(format!("MangaHub base64 error: {e}")))
+    };
+
+    let parts: Vec<&str> = pages.split(':').collect();
+    if parts.len() < 6 {
+        return Err(AppError::Other("MangaHub invalid enc:v1 payload".into()));
+    }
+    let key_id = parts[2];
+    let key_b64 = crypto_val
+        .get("keys")
+        .and_then(|k| k.get(key_id))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            let matches_id = crypto_val
+                .get("keyId")
+                .and_then(|v| v.as_str())
+                .map_or(true, |id| id == key_id);
+            if matches_id {
+                crypto_val.get("key").and_then(|v| v.as_str())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| AppError::Other(format!("MangaHub crypto key not found: {key_id}")))?;
+
+    let key_bytes = decode(key_b64)?;
+    let iv_bytes = decode(parts[3])?;
+    let auth_tag = decode(parts[4])?;
+    let mut ciphertext = decode(parts[5])?;
+    ciphertext.extend_from_slice(&auth_tag);
+
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+        .map_err(|e| AppError::Other(format!("MangaHub AES key error: {e}")))?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&iv_bytes), ciphertext.as_ref())
+        .map_err(|e| AppError::Other(format!("MangaHub AES decrypt error: {e}")))?;
+    String::from_utf8(plain).map_err(|e| AppError::Other(format!("MangaHub UTF-8 error: {e}")))
+}
+
+async fn post_mangahub_graphql(
+    client: &Client,
+    query: &str,
+    api_key: &str,
+) -> Result<serde_json::Value, AppError> {
+    let body = serde_json::json!({ "query": query });
+    let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/605.1.15 AmoDL/0.3.9";
+    let resp = client
+        .post("https://mangahub.io/graphql")
+        .header("User-Agent", ua)
+        .header("Accept", "application/json")
+        .header("Accept-Language", "en-US,en;q=0.5")
+        .header("DNT", "1")
+        .header("Origin", "https://mangahub.io")
+        .header("Referer", "https://mangahub.io/")
+        .header("x-mhub-access", api_key)
+        .header("Cookie", format!("mhub_access={api_key}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| AppError::Other(format!("MangaHub GraphQL request failed: {e}")))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| AppError::Other(format!("MangaHub GraphQL body error: {e}")))?;
+    serde_json::from_str(&text).map_err(|e| {
+        let snippet: String = text.chars().take(160).collect();
+        AppError::Other(format!(
+            "MangaHub non-JSON GraphQL response ({status}): {e} | body={snippet}"
+        ))
+    })
+}
+
+async fn extract_mangahub_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let (slug, num_str) = extract_mangahub_chapter_ref(chapter_url)
+        .ok_or_else(|| AppError::Other(format!("Invalid MangaHub chapter URL: {chapter_url}")))?;
+    let safe_slug = slug.replace('\\', "\\\\").replace('"', "\\\"");
+    let query = format!(
+        "{{ chapter(x: m01, slug: \"{safe_slug}\", number: {num_str}) {{ pages mangaID number }} }}"
+    );
+
+    let mut key = mangahub_random_key();
+    let mut parsed = post_mangahub_graphql(client, &query, &key).await?;
+    let err_msg = parsed
+        .pointer("/errors/0/message")
+        .and_then(|v| v.as_str())
+        .or_else(|| parsed.get("message").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_lowercase();
+    if err_msg.contains("rate limit")
+        || err_msg.contains("api key")
+        || err_msg.contains("encryption")
+        || err_msg.contains("permission")
+    {
+        if let Ok(r) = client
+            .get(format!("{chapter_url}?reloadKey=1"))
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", format!("https://mangahub.io/manga/{slug}"))
+            .send()
+            .await
+        {
+            for hv in r.headers().get_all("set-cookie") {
+                if let Ok(s) = hv.to_str() {
+                    if let Some(rest) = s.split("mhub_access=").nth(1) {
+                        if let Some(tok) = rest.split(';').next() {
+                            if !tok.is_empty() {
+                                key = tok.to_string();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        parsed = post_mangahub_graphql(client, &query, &key).await?;
+    }
+
+    let pages_raw = parsed
+        .pointer("/data/chapter/pages")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::Other(format!("MangaHub missing chapter pages: {parsed}")))?;
+
+    let pages_json = if pages_raw.starts_with("enc:v1") {
+        let crypto_val: serde_json::Value = client
+            .get("https://mangahub.io/api/chapter-crypto")
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .header("Referer", "https://mangahub.io/")
+            .send()
+            .await
+            .map_err(|e| AppError::Other(format!("MangaHub chapter-crypto failed: {e}")))?
+            .json()
+            .await
+            .map_err(|e| AppError::Other(format!("MangaHub chapter-crypto JSON failed: {e}")))?;
+        decrypt_mangahub_pages_json(pages_raw, &crypto_val)?
+    } else {
+        pages_raw.to_string()
+    };
+
+    parse_mangahub_pages_json(&pages_json)
+}
+
 async fn extract_magus_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
     let mut target = chapter_url.to_string();
     let html = fetch_html_resilient(client, &mut target, "https://magustoon.org/").await?;
@@ -2284,6 +2501,13 @@ async fn get_chapter_page_urls(
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
         .unwrap_or_default();
+
+    if host == "mangahub.io" || host.ends_with(".mangahub.io") {
+        let pages = extract_mangahub_pages(client, chapter_url).await?;
+        if !pages.is_empty() {
+            return Ok(pages);
+        }
+    }
 
     if host == "magustoon.org" || host.ends_with(".magustoon.org") {
         let pages = extract_magus_pages(client, chapter_url).await?;
@@ -2616,6 +2840,8 @@ async fn fetch_image_bytes(client: &Client, url: &str, referer: &str) -> Option<
         "https://ac.qq.com/"
     } else if url.contains("magustoon.org") {
         "https://magustoon.org/"
+    } else if url.contains("mghcdn.com") {
+        "https://mangahub.io/"
     } else {
         referer
     };
@@ -4381,6 +4607,40 @@ mod tests {
         let url = "https://magustoon.org/series/gimme-that-pacifier!/chapter-148";
         let pages = get_chapter_page_urls(&client, url, tmp.path()).await.unwrap();
         assert!(pages.len() >= 8, "Expected >=8 pages for ch 148, got {}", pages.len());
+        let PageItem::Single(first_img) = &pages[0] else {
+            panic!("Expected single page URL");
+        };
+        let bytes = fetch_image_bytes(&client, first_img, url).await.expect("image fetch");
+        assert!(bytes.len() > 1000 && detect_image_ext(&bytes).is_some());
+    }
+
+    #[test]
+    fn test_mangahub_parse_and_decrypt() {
+        let parsed = extract_mangahub_chapter_ref(
+            "https://mangahub.io/chapter/hachigatsu-kokonoka-boku-wa-kimi-ni-kuwareru/chapter-49",
+        );
+        assert_eq!(
+            parsed,
+            Some(("hachigatsu-kokonoka-boku-wa-kimi-ni-kuwareru".into(), "49".into()))
+        );
+        let pages = parse_mangahub_pages_json(r#"{"p":"imghub/","i":["1.jpg","2.jpg"]}"#).unwrap();
+        assert_eq!(
+            pages,
+            vec![
+                PageItem::Single("https://imgx.mghcdn.com/imghub/1.jpg".into()),
+                PageItem::Single("https://imgx.mghcdn.com/imghub/2.jpg".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_mangahub_extract_live() {
+        let client = Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let url = "https://mangahub.io/chapter/hachigatsu-kokonoka-boku-wa-kimi-ni-kuwareru/chapter-49";
+        let pages = get_chapter_page_urls(&client, url, tmp.path()).await.unwrap();
+        assert!(pages.len() >= 20, "Expected >=20 pages for ch 49, got {}", pages.len());
         let PageItem::Single(first_img) = &pages[0] else {
             panic!("Expected single page URL");
         };

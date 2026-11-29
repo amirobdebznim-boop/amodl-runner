@@ -1,0 +1,33 @@
+{
+  "id": "mangahub.io",
+  "name": "MangaHub",
+  "lang": "en",
+  "version": "1.0.0",
+  "baseUrl": "https://mangahub.io",
+  "kind": "mangahub",
+  "nsfw": false,
+  "_note": "GraphQL API at {baseUrl}/graphql with x-mhub-access / mhub_access cookie and optional enc:v1 AES-256-GCM page payload decryption via /api/chapter-crypto.",
+  "config": {
+    "mangaSource": "m01",
+    "keiyoushi_id": "mangahubio"
+  },
+  "popular": {
+    "url": "{baseUrl}/graphql"
+  },
+  "latest": {
+    "url": "{baseUrl}/graphql"
+  },
+  "search": {
+    "url": "{baseUrl}/graphql"
+  },
+  "details": {
+    "url": "{mangaUrl}"
+  },
+  "chapters": {
+    "url": "{mangaUrl}"
+  },
+  "pages": {
+    "url": "{chapterUrl}",
+    "image_selector": "img"
+  }
+}
