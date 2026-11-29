@@ -2392,7 +2392,7 @@ async fn post_mangahub_graphql(
     api_key: &str,
 ) -> Result<serde_json::Value, AppError> {
     let body = serde_json::json!({ "query": query });
-    let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/605.1.15 AmoDL/0.3.9";
+    let ua = "AmoDL-Runner/1.0";
     let resp = client
         .post("https://mangahub.io/graphql")
         .header("User-Agent", ua)
