@@ -134,6 +134,9 @@ struct Args {
 
     #[arg(long, default_value = "")]
     callback_url: String,
+
+    #[arg(long, default_value_t = false)]
+    resolve_manga: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2486,6 +2489,145 @@ async fn extract_mangahub_pages(client: &Client, chapter_url: &str) -> Result<Ve
     parse_mangahub_pages_json(&pages_json)
 }
 
+fn extract_mangahub_slug(url: &str) -> Option<String> {
+    let u = Url::parse(url.trim()).ok()?;
+    let mut segs = u.path_segments()?;
+    match (segs.next(), segs.next()) {
+        (Some("manga") | Some("chapter"), Some(slug)) if !slug.is_empty() => Some(slug.to_string()),
+        _ => None,
+    }
+}
+
+async fn resolve_mangahub_series(
+    client: &Client,
+    manga_url: &str,
+) -> Result<serde_json::Value, AppError> {
+    let slug = extract_mangahub_slug(manga_url)
+        .ok_or_else(|| AppError::Other(format!("Invalid MangaHub URL: {manga_url}")))?;
+    let safe_slug = slug.replace('\\', "\\\\").replace('"', "\\\"");
+    let query = format!(
+        "{{ manga(x: m01, slug: \"{safe_slug}\") {{ title slug image chapters {{ number title date }} }} }}"
+    );
+
+    let mut key = mangahub_random_key();
+    let mut parsed = post_mangahub_graphql(client, &query, &key).await?;
+    let err_msg = parsed
+        .pointer("/errors/0/message")
+        .and_then(|v| v.as_str())
+        .or_else(|| parsed.get("message").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_lowercase();
+    if err_msg.contains("rate limit")
+        || err_msg.contains("api key")
+        || err_msg.contains("encryption")
+        || err_msg.contains("permission")
+    {
+        if let Ok(r) = client
+            .get(format!("https://mangahub.io/chapter/{slug}/chapter-1?reloadKey=1"))
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", format!("https://mangahub.io/manga/{slug}"))
+            .send()
+            .await
+        {
+            for hv in r.headers().get_all("set-cookie") {
+                if let Ok(s) = hv.to_str() {
+                    if let Some(rest) = s.split("mhub_access=").nth(1) {
+                        if let Some(tok) = rest.split(';').next() {
+                            if !tok.is_empty() {
+                                key = tok.to_string();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        parsed = post_mangahub_graphql(client, &query, &key).await?;
+    }
+
+    let manga = parsed
+        .pointer("/data/manga")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| AppError::Other(format!("MangaHub series not found: {parsed}")))?;
+
+    let actual_slug = manga
+        .get("slug")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&slug);
+    let title = manga
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or(actual_slug)
+        .trim()
+        .to_string();
+    let cover_url = manga
+        .get("image")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|img| {
+            if img.starts_with("http://") || img.starts_with("https://") {
+                img.to_string()
+            } else {
+                format!("https://thumb.mghcdn.com/{}", img.trim_start_matches('/'))
+            }
+        });
+
+    let mut chapters: Vec<(f64, String, String)> = manga
+        .get("chapters")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let num = c.get("number")?.as_f64()?;
+            let num_str = if (num - num.trunc()).abs() < f64::EPSILON {
+                format!("{}", num as i64)
+            } else {
+                num.to_string()
+            };
+            let raw_title = c
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let label = if raw_title.contains(&num_str) {
+                raw_title
+            } else if !raw_title.is_empty() {
+                format!("Chapter {num_str} - {raw_title}")
+            } else {
+                format!("Chapter {num_str}")
+            };
+            let url = format!("https://mangahub.io/chapter/{actual_slug}/chapter-{num_str}");
+            Some((num, label, url))
+        })
+        .collect();
+    chapters.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let latest = chapters
+        .last()
+        .ok_or_else(|| AppError::Other("MangaHub series has 0 chapters".into()))?;
+    let free_chapters: Vec<serde_json::Value> = chapters
+        .iter()
+        .map(|(num, label, url)| serde_json::json!({ "num": num, "label": label, "url": url }))
+        .collect();
+
+    Ok(serde_json::json!({
+        "sourceId": "mangahub.io",
+        "mangaId": actual_slug,
+        "title": title,
+        "url": format!("https://mangahub.io/manga/{actual_slug}"),
+        "latestNum": latest.0,
+        "latestLabel": latest.1,
+        "latestUrl": latest.2,
+        "isLocked": false,
+        "coverUrl": cover_url,
+        "freeChapters": free_chapters,
+    }))
+}
+
 async fn extract_magus_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
     let mut target = chapter_url.to_string();
     let html = fetch_html_resilient(client, &mut target, "https://magustoon.org/").await?;
@@ -3917,6 +4059,34 @@ async fn main() {
         .timeout(Duration::from_secs(30))
         .build()
         .expect("Failed to build HTTP client");
+
+    if args.resolve_manga {
+        let payload = match resolve_mangahub_series(&client, &args.chapter_url).await {
+            Ok(result) => serde_json::json!({
+                "chat_id": args.chat_id,
+                "status_msg_id": args.status_msg_id,
+                "manga_url": args.chapter_url,
+                "result": result,
+            }),
+            Err(e) => serde_json::json!({
+                "chat_id": args.chat_id,
+                "status_msg_id": args.status_msg_id,
+                "manga_url": args.chapter_url,
+                "error": format!("{e}"),
+            }),
+        };
+        if !args.callback_url.is_empty() {
+            let _ = client
+                .post(&args.callback_url)
+                .header("Authorization", format!("Bearer {}", args.bot_token))
+                .json(&payload)
+                .send()
+                .await;
+        } else {
+            println!("{payload}");
+        }
+        return;
+    }
 
     let outcome = run_pipeline(&args, &client, Arc::clone(&progress), &repo_root).await;
 

@@ -1,0 +1,63 @@
+name: Resolve Manga Metadata
+
+on:
+  workflow_dispatch:
+    inputs:
+      chat_id:
+        description: 'Telegram Chat ID'
+        required: true
+        type: string
+      manga_url:
+        description: 'Manga URL'
+        required: true
+        type: string
+      status_msg_id:
+        description: 'Status message ID to update/delete'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: resolve-${{ inputs.chat_id }}
+  cancel-in-progress: true
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore precompiled telegram_downloader binary
+        id: cache-bin
+        uses: actions/cache@v4
+        with:
+          path: bin/telegram_downloader
+          key: dl-bin-${{ runner.os }}-${{ hashFiles('src/**', 'Cargo.*') }}
+
+      - name: Set up Rust toolchain (only on cache miss)
+        if: steps.cache-bin.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build binary (only on cache miss)
+        if: steps.cache-bin.outputs.cache-hit != 'true'
+        run: |
+          cargo build --release
+          mkdir -p bin
+          cp target/release/telegram_downloader bin/telegram_downloader
+
+      - name: Resolve manga metadata and callback worker
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          MANGA_URL: ${{ inputs.manga_url }}
+          STATUS_MSG_ID: ${{ inputs.status_msg_id }}
+        run: |
+          chmod +x ./bin/telegram_downloader
+          ./bin/telegram_downloader \
+            --resolve-manga \
+            --chat-id "$CHAT_ID" \
+            --chapter-url "$MANGA_URL" \
+            --status-msg-id "$STATUS_MSG_ID" \
+            --callback-url "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/resolve-callback"
