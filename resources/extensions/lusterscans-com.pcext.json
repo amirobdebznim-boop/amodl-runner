@@ -1,0 +1,16 @@
+{
+  "id": "lusterscans.com",
+  "name": "Luster Scans",
+  "lang": "en",
+  "version": "1.0.0",
+  "baseUrl": "https://lusterscans.com",
+  "kind": "universal",
+  "nsfw": false,
+  "details": { "url": "{baseUrl}/series/{mangaUrl}/" },
+  "chapters": { "url": "{baseUrl}/series/{mangaUrl}/" },
+  "pages": {
+    "url": "{baseUrl}/chapter/{chapterUrl}/",
+    "image_selector": "#pages img[uid], img.myImage[uid], div#pages img[uid]",
+    "image_attr": "uid"
+  }
+}

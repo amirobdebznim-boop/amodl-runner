@@ -1337,7 +1337,7 @@ async fn fetch_html_resilient(
 
     if is_cloudflare_challenge(&html_text) {
         let msg = if html_text.contains("Sorry, you have been blocked") {
-            "آی‌پی سرور توسط فایروال ضدربات (Cloudflare WAF) این سورس مسدود (Block) شده است. لطفاً از سورس‌های دیگر یا اپلیکیشن دسکتاپ استفاده کنید.".to_string()
+            "آی‌پی سرور توسط فایروال ضدربات (Cloudflare WAF) این سورس مسدود (Block) شده است. لطفاً از سورس‌های دیگر استفاده کنید.".to_string()
         } else {
             "این سورس دارای سیستم ضدربات Cloudflare Turnstile است و در حال حاضر دانلود خودکار آن مسدود می‌باشد.".to_string()
         };
@@ -1403,7 +1403,7 @@ async fn extract_html_pages(
         for el in doc.select(&uid_sel) {
             let v = el.value();
             if let Some(uid) = v.attr("uid").or_else(|| v.attr("data-uid")) {
-                let clean_uid = uid.trim();
+                let clean_uid = uid.trim().trim_start_matches('/');
                 if !clean_uid.is_empty() {
                     let full_url = if clean_uid.starts_with("http") {
                         clean_uid.to_string()
@@ -3789,7 +3789,7 @@ async fn run_pipeline(
                 .send_error(
                     client,
                     &format!(
-                        "<tg-emoji emoji-id=\"5339428493992162714\">🚫</tg-emoji> <b>سورس تحت محافظت ضدربات است:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}\n\n{}\n<i>دانلود خودکار این سورس مسدود است. لطفاً از سورس‌های دیگر یا اپلیکیشن دسکتاپ استفاده فرمایید.</i>",
+                        "<tg-emoji emoji-id=\"5339428493992162714\">🚫</tg-emoji> <b>سورس تحت محافظت ضدربات است:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}\n\n{}\n<i>دانلود خودکار این سورس مسدود است. لطفاً از سورس‌های دیگر استفاده فرمایید.</i>",
                         html_escape(&cbe)
                     ),
                 )
@@ -4437,6 +4437,38 @@ mod tests {
         }
         assert_eq!(urls.len(), 3);
         assert_eq!(urls[0], "https://cdn.meowing.org/uploads/65c77e18cf0.avif");
+    }
+
+    #[test]
+    fn test_lusterscans_manifest_and_uid_extraction() {
+        let manifests = load_manifests(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let manifest = find_matching_manifest(
+            &manifests,
+            "https://lusterscans.com/chapter/65bf381c912-6615f8879d7/",
+        )
+        .expect("lusterscans-com.pcext.json manifest should load");
+        assert_eq!(
+            manifest.get("id").and_then(|v| v.as_str()),
+            Some("lusterscans.com")
+        );
+
+        let sample_html = r#"
+            <img src="/assets/images/placeholder.svg?clear=3" count="0" uid="6615f8879d7.avif" class="lazy w-full myImage">
+            <img src="/assets/images/placeholder.svg?clear=3" count="1" uid="/6615f8879d8.avif" class="lazy w-full myImage">
+        "#;
+        let doc = Html::parse_document(sample_html);
+        let uid_sel = Selector::parse("#pages img[uid], img.myImage[uid], div#pages img[uid]").unwrap();
+        let mut urls = Vec::new();
+        for el in doc.select(&uid_sel) {
+            if let Some(uid) = el.value().attr("uid") {
+                let clean_uid = uid.trim().trim_start_matches('/');
+                urls.push(format!("https://cdn.meowing.org/uploads/{clean_uid}"));
+            }
+        }
+        assert_eq!(urls, vec![
+            "https://cdn.meowing.org/uploads/6615f8879d7.avif",
+            "https://cdn.meowing.org/uploads/6615f8879d8.avif",
+        ]);
     }
 
     #[test]
