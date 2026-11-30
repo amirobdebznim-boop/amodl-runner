@@ -3868,21 +3868,37 @@ async fn run_pipeline(
         )
         .await;
 
-    let is_lusterscans = Url::parse(&chapter_url)
+    let prefer_worker_pages = Url::parse(&chapter_url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-        .is_some_and(|h| h == "lusterscans.com" || h.ends_with(".lusterscans.com"));
+        .is_some_and(|h| {
+            h == "lusterscans.com"
+                || h.ends_with(".lusterscans.com")
+                || h == "mistscans.org"
+                || h.ends_with(".mistscans.org")
+        });
 
-    let worker_pages = if is_lusterscans && !args.callback_url.is_empty() && !args.bot_token.is_empty() {
+    let can_use_worker = !args.callback_url.is_empty() && !args.bot_token.is_empty();
+    let worker_pages = if prefer_worker_pages && can_use_worker {
         resolve_pages_via_worker(client, &args.callback_url, &args.bot_token, &chapter_url).await
     } else {
         None
     };
 
-    let pages = match match worker_pages {
+    let pages_result = match worker_pages {
         Some(p) => Ok(p),
-        None => get_chapter_page_urls(client, &chapter_url, repo_root).await,
-    } {
+        None => match get_chapter_page_urls(client, &chapter_url, repo_root).await {
+            Err(AppError::CloudflareBlocked(cbe)) if can_use_worker => {
+                match resolve_pages_via_worker(client, &args.callback_url, &args.bot_token, &chapter_url).await {
+                    Some(p) => Ok(p),
+                    None => Err(AppError::CloudflareBlocked(cbe)),
+                }
+            }
+            other => other,
+        },
+    };
+
+    let pages = match pages_result {
         Ok(p) => p,
         Err(AppError::ChapterLocked(cle)) => {
             let msg = if cle.is_empty() {
