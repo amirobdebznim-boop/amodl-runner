@@ -2628,6 +2628,40 @@ async fn resolve_mangahub_series(
     }))
 }
 
+async fn resolve_pages_via_worker(
+    client: &Client,
+    callback_url: &str,
+    bot_token: &str,
+    chapter_url: &str,
+) -> Option<Vec<PageItem>> {
+    let parsed_cb = Url::parse(callback_url).ok()?;
+    let origin = parsed_cb.origin().ascii_serialization();
+    let endpoint = format!("{origin}/api/runner/resolve-pages");
+    let res = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {bot_token}"))
+        .json(&serde_json::json!({ "url": chapter_url }))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let body: Value = res.json().await.ok()?;
+    let pages: Vec<PageItem> = body
+        .get("pages")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| PageItem::Single(s.to_string())))
+        .collect();
+    if pages.is_empty() {
+        None
+    } else {
+        Some(pages)
+    }
+}
+
 async fn extract_magus_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
     let mut target = chapter_url.to_string();
     let html = fetch_html_resilient(client, &mut target, "https://magustoon.org/").await?;
@@ -3756,7 +3790,21 @@ async fn run_pipeline(
         .update(client, "🔍 در حال استخراج تصاویر چپتر...", 10, true)
         .await;
 
-    let pages = match get_chapter_page_urls(client, &chapter_url, repo_root).await {
+    let is_lusterscans = Url::parse(&chapter_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+        .is_some_and(|h| h == "lusterscans.com" || h.ends_with(".lusterscans.com"));
+
+    let worker_pages = if is_lusterscans && !args.callback_url.is_empty() && !args.bot_token.is_empty() {
+        resolve_pages_via_worker(client, &args.callback_url, &args.bot_token, &chapter_url).await
+    } else {
+        None
+    };
+
+    let pages = match match worker_pages {
+        Some(p) => Ok(p),
+        None => get_chapter_page_urls(client, &chapter_url, repo_root).await,
+    } {
         Ok(p) => p,
         Err(AppError::ChapterLocked(cle)) => {
             let msg = if cle.is_empty() {
