@@ -48,6 +48,11 @@ on:
         required: false
         default: ''
         type: string
+      lang:
+        description: 'UI Language (fa or en)'
+        required: false
+        default: 'fa'
+        type: string
 
 concurrency:
   group: download-${{ inputs.chat_id }}-${{ inputs.job_id }}
@@ -108,7 +113,9 @@ jobs:
           DOWNLOAD_FORMAT: ${{ inputs.archive_format }}
           DOWNLOAD_DELIVERY_MODE: ${{ inputs.delivery_mode }}
           DOWNLOAD_BATCH_JSON: ${{ inputs.batch_json }}
+          DOWNLOAD_LANG: ${{ inputs.lang }}
         run: |
+          LANG_ARG="${DOWNLOAD_LANG:-fa}"
           if [ -n "$DOWNLOAD_BATCH_JSON" ] && [ "$DOWNLOAD_BATCH_JSON" != "[]" ]; then
             echo "Running batch download from JSON..."
             echo "$DOWNLOAD_BATCH_JSON" | jq -c '.[]' | while read -r item; do
@@ -126,6 +133,7 @@ jobs:
                 --job-id "$JID" \
                 --format "$DOWNLOAD_FORMAT" \
                 --delivery-mode "$DOWNLOAD_DELIVERY_MODE" \
+                --lang "$LANG_ARG" \
                 --callback-url "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/download-callback" < /dev/null || echo "Batch item $LABEL ($JID) finished with non-zero exit code"
             done
           else
@@ -138,6 +146,7 @@ jobs:
               --status-msg-id "$DOWNLOAD_STATUS_MSG_ID" \
               --format "$DOWNLOAD_FORMAT" \
               --delivery-mode "$DOWNLOAD_DELIVERY_MODE" \
+              --lang "$LANG_ARG" \
               --callback-url "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/download-callback"
           fi
 

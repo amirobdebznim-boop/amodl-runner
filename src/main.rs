@@ -135,6 +135,9 @@ struct Args {
     #[arg(long, default_value = "")]
     callback_url: String,
 
+    #[arg(long, default_value = "fa")]
+    lang: String,
+
     #[arg(long, default_value_t = false)]
     resolve_manga: bool,
 }
@@ -2794,10 +2797,12 @@ struct TelegramProgress {
     label: String,
     fmt: String,
     job_id: i64,
+    is_en: bool,
     last_update: Mutex<Option<Instant>>,
 }
 
 impl TelegramProgress {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         bot_token: String,
         chat_id: String,
@@ -2806,6 +2811,7 @@ impl TelegramProgress {
         label: String,
         fmt: &str,
         job_id: i64,
+        lang: &str,
     ) -> Self {
         let msg_id = status_msg_id.trim().parse::<i64>().ok();
         Self {
@@ -2816,6 +2822,7 @@ impl TelegramProgress {
             label,
             fmt: fmt.to_uppercase(),
             job_id,
+            is_en: lang.eq_ignore_ascii_case("en"),
             last_update: Mutex::new(None),
         }
     }
@@ -2843,12 +2850,21 @@ impl TelegramProgress {
         }
 
         let bar_str = Self::bar(percent);
-        let text = format!(
-            "<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>در حال پردازش دانلود:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>{}</code>\n\n{stage_text}\n<code>[{bar_str}]</code> <b>{percent}%</b>",
-            html_escape(&self.title),
-            html_escape(&self.label),
-            self.fmt
-        );
+        let text = if self.is_en {
+            format!(
+                "<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>Processing download:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>Format:</b> <code>{}</code>\n\n{stage_text}\n<code>[{bar_str}]</code> <b>{percent}%</b>",
+                html_escape(&self.title),
+                html_escape(&self.label),
+                self.fmt
+            )
+        } else {
+            format!(
+                "<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>در حال پردازش دانلود:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>{}</code>\n\n{stage_text}\n<code>[{bar_str}]</code> <b>{percent}%</b>",
+                html_escape(&self.title),
+                html_escape(&self.label),
+                self.fmt
+            )
+        };
 
         let _ = client
             .post(format!(
@@ -3322,10 +3338,15 @@ async fn download_all_images(
                 *c
             };
             let pct = 10 + ((done as f64 / total as f64) * 70.0) as i32;
+            let page_stage = if prog_c.is_en {
+                format!("📥 Downloading pages ({done} of {total}):")
+            } else {
+                format!("📥 در حال دریافت صفحات ({done} از {total}):")
+            };
             prog_c
                 .update(
                     &client_c,
-                    &format!("📥 در حال دریافت صفحات ({done} از {total}):"),
+                    &page_stage,
                     pct,
                     done == total,
                 )
@@ -3350,7 +3371,11 @@ async fn download_all_images(
         progress
             .update(
                 client,
-                "🛡 در حال دریافت با لایه ضد تحریم (Bypass CDN)...",
+                if progress.is_en {
+                    "🛡 Retrying with browser impersonation (Bypass CDN)..."
+                } else {
+                    "🛡 در حال دریافت با لایه ضد تحریم (Bypass CDN)..."
+                },
                 35,
                 false,
             )
@@ -3593,23 +3618,39 @@ async fn deliver_to_telegram(
     let title_esc = html_escape(title);
     let label_esc = html_escape(label);
 
+    let is_en = progress.is_en;
     if !should_send_link {
         progress
-            .update(client, "🚀 در حال ارسال فایل به تلگرام...", 95, true)
+            .update(
+                client,
+                if is_en {
+                    "🚀 Sending file to Telegram..."
+                } else {
+                    "🚀 در حال ارسال فایل به تلگرام..."
+                },
+                95,
+                true,
+            )
             .await;
-        let caption = format!(
-            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>فایل آماده شد!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5460980668378931880\">⭐</tg-emoji> <i>آماده مطالعه در نرم‌افزارهای کمیک‌خوان و گالری.</i>"
-        );
+        let caption = if is_en {
+            format!(
+                "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>File Ready!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>Format:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5460980668378931880\">⭐</tg-emoji> <i>Ready to read in comic readers &amp; gallery.</i>"
+            )
+        } else {
+            format!(
+                "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>فایل آماده شد!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5460980668378931880\">⭐</tg-emoji> <i>آماده مطالعه در نرم‌افزارهای کمیک‌خوان و گالری.</i>"
+            )
+        };
         let mut keyboard = Vec::new();
         if progress.job_id != 0 {
             keyboard.push(vec![json!({
-                "text": "گزارش مشکل در فایل",
+                "text": if is_en { "Report File Issue" } else { "گزارش مشکل در فایل" },
                 "icon_custom_emoji_id": "5258382581375723416",
                 "callback_data": format!("rep_err:{}", progress.job_id)
             })]);
         }
         keyboard.push(vec![json!({
-            "text": "منوی اصلی",
+            "text": if is_en { "Main Menu" } else { "منوی اصلی" },
             "icon_custom_emoji_id": "5305757775752620395",
             "callback_data": "p:home"
         })]);
@@ -3664,7 +3705,16 @@ async fn deliver_to_telegram(
     }
 
     progress
-        .update(client, "🌐 در حال آماده‌سازی لینک مستقیم دانلود...", 92, true)
+        .update(
+            client,
+            if is_en {
+                "🌐 Preparing direct download link..."
+            } else {
+                "🌐 در حال آماده‌سازی لینک مستقیم دانلود..."
+            },
+            92,
+            true,
+        )
         .await;
     let link_url = match upload_to_litterbox(client, archive_path, "12h").await {
         Some(u) => Some(u),
@@ -3672,35 +3722,54 @@ async fn deliver_to_telegram(
     };
     let Some(link_url) = link_url else {
         progress
-            .send_error(client, "❌ خطا در آپلود فایل برای لینک مستقیم موقت")
+            .send_error(
+                client,
+                if is_en {
+                    "❌ Failed to upload file for temporary direct link"
+                } else {
+                    "❌ خطا در آپلود فایل برای لینک مستقیم موقت"
+                },
+            )
             .await;
         return (false, Some("Failed to upload to temporary storage".to_string()));
     };
 
-    let reason_text = if file_too_large {
+    let reason_text = if is_en {
+        if file_too_large {
+            "Due to large file size (over 50 MB)"
+        } else {
+            "Per direct delivery settings"
+        }
+    } else if file_too_large {
         "به دلیل حجم بالای فایل (بیش از ۵۰ مگابایت)"
     } else {
         "طبق تنظیمات تحویل مستقیم"
     };
 
-    let msg_text = format!(
-        "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>فایل آماده شد!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}، لینک دانلود مستقیم موقت برای شما ایجاد شد:\n\n🔗 <a href=\"{link_url}\"><b>دانلود مستقیم فایل {fmt_upper} (کلیک کنید)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>اعتبار لینک:</b> ۱۲ ساعت (پس از پایان مهلت به صورت خودکار حذف می‌شود)."
-    );
+    let msg_text = if is_en {
+        format!(
+            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>File Ready!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>Format:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}, your temporary direct download link is ready:\n\n🔗 <a href=\"{link_url}\"><b>Direct Download {fmt_upper} (Click here)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>Link expiry:</b> 12 hours (automatically deleted afterward)."
+        )
+    } else {
+        format!(
+            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>فایل آماده شد!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}، لینک دانلود مستقیم موقت برای شما ایجاد شد:\n\n🔗 <a href=\"{link_url}\"><b>دانلود مستقیم فایل {fmt_upper} (کلیک کنید)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>اعتبار لینک:</b> ۱۲ ساعت (پس از پایان مهلت به صورت خودکار حذف می‌شود)."
+        )
+    };
 
     let mut rows = vec![vec![json!({
-        "text": format!("دانلود مستقیم ({fmt_upper} - {size_mb:.1}MB)"),
+        "text": if is_en { format!("Direct Download ({fmt_upper} - {size_mb:.1}MB)") } else { format!("دانلود مستقیم ({fmt_upper} - {size_mb:.1}MB)") },
         "icon_custom_emoji_id": "5373342633798167891",
         "url": link_url
     })]];
     if progress.job_id != 0 {
         rows.push(vec![json!({
-            "text": "گزارش مشکل در فایل",
+            "text": if is_en { "Report File Issue" } else { "گزارش مشکل در فایل" },
             "icon_custom_emoji_id": "5258382581375723416",
             "callback_data": format!("rep_err:{}", progress.job_id)
         })]);
     }
     rows.push(vec![json!({
-        "text": "منوی اصلی",
+        "text": if is_en { "Main Menu" } else { "منوی اصلی" },
         "icon_custom_emoji_id": "5305757775752620395",
         "callback_data": "p:home"
     })]);
@@ -3787,7 +3856,16 @@ async fn run_pipeline(
     println!("[AmoDL] Target: {} ({}) - {}", args.title, args.label, chapter_url);
 
     progress
-        .update(client, "🔍 در حال استخراج تصاویر چپتر...", 10, true)
+        .update(
+            client,
+            if progress.is_en {
+                "🔍 Extracting chapter images..."
+            } else {
+                "🔍 در حال استخراج تصاویر چپتر..."
+            },
+            10,
+            true,
+        )
         .await;
 
     let is_lusterscans = Url::parse(&chapter_url)
@@ -3808,20 +3886,27 @@ async fn run_pipeline(
         Ok(p) => p,
         Err(AppError::ChapterLocked(cle)) => {
             let msg = if cle.is_empty() {
-                "این چپتر قفل است (نیاز به سکه یا خرید دارد) و هنوز رایگان نشده است.".to_string()
+                if progress.is_en {
+                    "This chapter is locked (requires coins or purchase) and is not free yet.".to_string()
+                } else {
+                    "این چپتر قفل است (نیاز به سکه یا خرید دارد) و هنوز رایگان نشده است.".to_string()
+                }
             } else {
                 cle
             };
             eprintln!("[AmoDL] Chapter locked error: {msg}");
-            progress
-                .send_error(
-                    client,
-                    &format!(
-                        "<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> <b>این چپتر قفل است:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}\n\n{}\n<i>به محض آزادسازی رایگان در سورس، قابل دریافت خواهد بود.</i>",
-                        html_escape(&msg)
-                    ),
+            let lock_body = if progress.is_en {
+                format!(
+                    "<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> <b>This chapter is locked:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}\n\n{}\n<i>It will be downloadable as soon as it unlocks for free on the source.</i>",
+                    html_escape(&msg)
                 )
-                .await;
+            } else {
+                format!(
+                    "<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> <b>این چپتر قفل است:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}\n\n{}\n<i>به محض آزادسازی رایگان در سورس، قابل دریافت خواهد بود.</i>",
+                    html_escape(&msg)
+                )
+            };
+            progress.send_error(client, &lock_body).await;
             return RunOutcome {
                 status: "failed",
                 err_msg: Some(msg),
@@ -3833,15 +3918,18 @@ async fn run_pipeline(
         }
         Err(AppError::CloudflareBlocked(cbe)) => {
             eprintln!("[AmoDL] Cloudflare blocked error: {cbe}");
-            progress
-                .send_error(
-                    client,
-                    &format!(
-                        "<tg-emoji emoji-id=\"5339428493992162714\">🚫</tg-emoji> <b>سورس تحت محافظت ضدربات است:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}\n\n{}\n<i>دانلود خودکار این سورس مسدود است. لطفاً از سورس‌های دیگر استفاده فرمایید.</i>",
-                        html_escape(&cbe)
-                    ),
+            let cf_body = if progress.is_en {
+                format!(
+                    "<tg-emoji emoji-id=\"5339428493992162714\">🚫</tg-emoji> <b>Source is protected by anti-bot:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}\n\n{}\n<i>Automatic download for this source is currently blocked. Please try another source.</i>",
+                    html_escape(&cbe)
                 )
-                .await;
+            } else {
+                format!(
+                    "<tg-emoji emoji-id=\"5339428493992162714\">🚫</tg-emoji> <b>سورس تحت محافظت ضدربات است:</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}\n\n{}\n<i>دانلود خودکار این سورس مسدود است. لطفاً از سورس‌های دیگر استفاده فرمایید.</i>",
+                    html_escape(&cbe)
+                )
+            };
+            progress.send_error(client, &cf_body).await;
             return RunOutcome {
                 status: "failed",
                 err_msg: Some(cbe),
@@ -3853,11 +3941,16 @@ async fn run_pipeline(
         }
         Err(AppError::Other(e)) => {
             eprintln!("[AmoDL] Extraction error: {e}");
+            let err_header = if progress.is_en {
+                "Unexpected download processing error:"
+            } else {
+                "خطای غیرمنتظره در پردازش دانلود:"
+            };
             progress
                 .send_error(
                     client,
                     &format!(
-                        "<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> <b>خطای غیرمنتظره در پردازش دانلود:</b>\n<code>{}</code>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}",
+                        "<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> <b>{err_header}</b>\n<code>{}</code>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}",
                         html_escape(&e.chars().take(200).collect::<String>())
                     ),
                 )
@@ -3907,15 +4000,18 @@ async fn run_pipeline(
     println!("[AmoDL] Downloaded {images_count}/{pages_count} images");
 
     if images_count < 1 || (images_count as f64) < (pages_count as f64) * 0.5 {
-        let msg = format!(
-            "تعداد صفحات دریافت شده ({images_count} از {pages_count}) بسیار کم یا نامعتبر است."
-        );
+        let msg = if progress.is_en {
+            format!("Retrieved too few or invalid pages ({images_count} of {pages_count}).")
+        } else {
+            format!("تعداد صفحات دریافت شده ({images_count} از {pages_count}) بسیار کم یا نامعتبر است.")
+        };
         eprintln!("[AmoDL] Error: {msg}");
+        let err_header = if progress.is_en { "Image download error:" } else { "خطا در دانلود تصاویر:" };
         progress
             .send_error(
                 client,
                 &format!(
-                    "<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> <b>خطا در دانلود تصاویر:</b> {}\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}",
+                    "<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> <b>{err_header}</b> {}\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}",
                     html_escape(&msg)
                 ),
             )
@@ -3939,7 +4035,11 @@ async fn run_pipeline(
         progress
             .update(
                 client,
-                "⚡ بهینه‌سازی کیفیت و حجم تصاویر (JPEG 90%)...",
+                if progress.is_en {
+                    "⚡ Optimizing image quality & size (JPEG 90%)..."
+                } else {
+                    "⚡ بهینه‌سازی کیفیت و حجم تصاویر (JPEG 90%)..."
+                },
                 82,
                 true,
             )
@@ -3955,13 +4055,13 @@ async fn run_pipeline(
         }
     }
 
+    let pkg_stage = if progress.is_en {
+        format!("📦 Packaging {} file...", args.format.to_uppercase())
+    } else {
+        format!("📦 در حال بسته‌بندی فایل {}...", args.format.to_uppercase())
+    };
     progress
-        .update(
-            client,
-            &format!("📦 در حال بسته‌بندی فایل {}...", args.format.to_uppercase()),
-            85,
-            true,
-        )
+        .update(client, &pkg_stage, 85, true)
         .await;
 
     let clean_title: String = SANITIZE_RE
@@ -4017,14 +4117,17 @@ async fn run_pipeline(
     println!("[AmoDL] Archive created: {final_file_size} bytes");
 
     if final_file_size < 5 * 1024 || images_count < 1 {
-        let msg = format!(
-            "فایل فشرده حاصله ناقص یا بسیار کوچک ({final_file_size} بایت) است و قابل ارسال نمی‌باشد."
-        );
+        let msg = if progress.is_en {
+            format!("Generated archive is incomplete or too small ({final_file_size} bytes) and cannot be sent.")
+        } else {
+            format!("فایل فشرده حاصله ناقص یا بسیار کوچک ({final_file_size} بایت) است و قابل ارسال نمی‌باشد.")
+        };
+        let val_header = if progress.is_en { "File validation error:" } else { "خطا در اعتبارسنجی فایل:" };
         progress
             .send_error(
                 client,
                 &format!(
-                    "<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> <b>خطا در اعتبارسنجی فایل:</b> {}\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}",
+                    "<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> <b>{val_header}</b> {}\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}",
                     html_escape(&msg)
                 ),
             )
@@ -4065,7 +4168,12 @@ async fn run_pipeline(
     } else {
         let e_msg = err.unwrap_or_else(|| "Delivery to Telegram failed".to_string());
         eprintln!("Delivery failed: {e_msg}");
-        progress.send_error(client, &format!("❌ خطا در تحویل فایل: {e_msg}")).await;
+        let delivery_err = if progress.is_en {
+            format!("❌ File delivery error: {e_msg}")
+        } else {
+            format!("❌ خطا در تحویل فایل: {e_msg}")
+        };
+        progress.send_error(client, &delivery_err).await;
         RunOutcome {
             status: "failed",
             err_msg: Some(e_msg),
@@ -4097,6 +4205,7 @@ async fn main() {
         args.label.clone(),
         &args.format,
         numeric_job_id,
+        &args.lang,
     ));
 
     let client = Client::builder()
