@@ -3876,6 +3876,8 @@ async fn run_pipeline(
                 || h.ends_with(".lusterscans.com")
                 || h == "mistscans.org"
                 || h.ends_with(".mistscans.org")
+                || h == "mgread.io"
+                || h.ends_with(".mgread.io")
         });
 
     let can_use_worker = !args.callback_url.is_empty() && !args.bot_token.is_empty();
