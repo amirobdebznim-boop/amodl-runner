@@ -52,6 +52,50 @@ static LOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:this chapter is locked|chapter is locked|\blocked chapter\b|premium chapter|please purchase it to read|unlock to continue reading|sign in to unlock|unlocking grants permanent access|unlock this (?:exciting )?chapter|unlock(?:s)? for \d+ coins?|cost to unlock|fast pass chapter|early access chapter|get coins to unlock|coins to read|(?:\\"|")isRedacted(?:\\"|")\s*:\s*true)"#).unwrap()
 });
 
+static LOCKED_ISSUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\blocked chapter issue\b").unwrap()
+});
+
+static LUNATOONS_LOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)__READER_LOCKED__\s*=\s*true\b").unwrap()
+});
+
+static LUACOMIC_PAID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:\\"|")price(?:\\"|")\s*:\s*[1-9]\d*"#).unwrap()
+});
+
+fn is_clean_html_locked(html: &str) -> bool {
+    let no_scripts = SCRIPT_STYLE_RX.replace_all(html, "");
+    let clean = LOCKED_ISSUE_RE.replace_all(&no_scripts, "");
+    LOCK_RE.is_match(&clean)
+}
+
+fn should_prefer_worker_pages(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+        .is_some_and(|h| {
+            [
+                "lusterscans.com",
+                "mistscans.org",
+                "mgread.io",
+                "lunatoons.net",
+                "lunatoons.org",
+                "roliascan.com",
+                "stonescape.xyz",
+                "rumanhua2.com",
+                "dumanwu.com",
+                "dumanwu1.com",
+                "nyxscans.com",
+                "luacomic.org",
+                "mangabuff.ru",
+                "aquamanga.io",
+            ]
+            .iter()
+            .any(|&d| h == d || h.ends_with(&format!(".{d}")))
+        })
+}
+
 static PREM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:-\s*premium\b|\bearly access\b|\[premium\]|\(premium\)|\bpremium chapter\b)").unwrap()
 });
@@ -93,12 +137,27 @@ static CW_PAGES_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn normalize_chapter_url(url: &str) -> String {
-    if let Some(caps) = DUP_CH_RE.captures(url) {
+    let mut normalized = url.trim().to_string();
+    if let Some(caps) = DUP_CH_RE.captures(&normalized) {
         if caps.get(1).map(|m| m.as_str()) == caps.get(2).map(|m| m.as_str()) {
-            return DUP_CH_RE.replace(url, "/chapter-$1").to_string();
+            normalized = DUP_CH_RE.replace(&normalized, "/chapter-$1").to_string();
         }
     }
-    url.to_string()
+    if let Ok(mut parsed) = Url::parse(&normalized) {
+        if let Some(host) = parsed.host_str().map(|h| h.to_lowercase()) {
+            let bare = host.strip_prefix("www.").unwrap_or(&host);
+            if bare == "dumanwu1.com" || bare == "rumanhua2.com" {
+                let _ = parsed.set_scheme("http");
+                return parsed.to_string();
+            }
+            if bare == "lunatoons.org" {
+                let _ = parsed.set_scheme("https");
+                let _ = parsed.set_host(Some("lunatoons.net"));
+                return parsed.to_string();
+            }
+        }
+    }
+    normalized
 }
 
 
@@ -1366,6 +1425,16 @@ async fn extract_html_pages(
 
     let referer = chapter_url.clone();
     let html_text = fetch_html_resilient(client, &mut chapter_url, &referer).await?;
+    let host_lower = Url::parse(&chapter_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+        .unwrap_or_default();
+
+    if host_lower.contains("lunatoons.") && LUNATOONS_LOCK_RE.is_match(&html_text) {
+        return Err(AppError::ChapterLocked(
+            "این چپتر در Lunatoons قفل (نیازمند سکه) است و هنوز رایگان نشده است.".to_string(),
+        ));
+    }
 
     if html_text.contains(r#""isRedacted":true"#)
         || html_text.contains(r#"\"isRedacted\":true"#)
@@ -1459,7 +1528,15 @@ async fn extract_html_pages(
 
     let candidates: &[(&str, &[&str])] = &[
         (
-            "img[data-reader-page-image], [data-reader-page-image] img, img[data-reader-index], [data-reader-index] img",
+            "img[data-reader-page-image], [data-reader-page-image] img, img[data-reader-index], [data-reader-index] img, img[data-comic-page='true']",
+            &["src", "data-src", "data-original-src", "data-original", "data-lazy-src"],
+        ),
+        (
+            "#strip-reader img.reader-page, img.reader-page",
+            &["src", "data-src", "data-original-src", "data-original", "data-lazy-src"],
+        ),
+        (
+            ".reader__pages img, .reader__item img",
             &["src", "data-src", "data-original-src", "data-original", "data-lazy-src"],
         ),
         (
@@ -1550,8 +1627,16 @@ async fn extract_html_pages(
         }
     }
 
-    let clean_html = SCRIPT_STYLE_RX.replace_all(&html_text, "");
-    if LOCK_RE.is_match(&clean_html) {
+    if host_lower.contains("luacomic.org")
+        && !html_text.contains("data-comic-page")
+        && LUACOMIC_PAID_RE.is_match(&html_text)
+    {
+        return Err(AppError::ChapterLocked(
+            "این چپتر در LuaComic پولی است و هنوز رایگان نشده است.".to_string(),
+        ));
+    }
+
+    if is_clean_html_locked(&html_text) {
         return Err(AppError::ChapterLocked(
             "این چپتر قفل/پولی (Premium یا نیازمند سکه) است و هنوز رایگان نشده است.".to_string(),
         ));
@@ -2265,8 +2350,7 @@ fn parse_magus_pages(html: &str, chapter_url: &str) -> Result<Vec<PageItem>, App
     ]
     .iter()
     .any(|pat| html.contains(pat));
-    let clean_html = SCRIPT_STYLE_RX.replace_all(html, "");
-    if is_ts_locked || LOCK_RE.is_match(&clean_html) {
+    if is_ts_locked || is_clean_html_locked(html) {
         return Err(AppError::ChapterLocked(
             "این چپتر قفل/پولی (نیازمند سکه در Magus Manga) است و هنوز رایگان نشده است.".to_string(),
         ));
@@ -2671,6 +2755,329 @@ async fn extract_magus_pages(client: &Client, chapter_url: &str) -> Result<Vec<P
     parse_magus_pages(&html, &target)
 }
 
+fn parse_stonescape_chapter_ref(chapter_url: &str) -> Option<(String, f64)> {
+    let parsed = Url::parse(chapter_url.trim()).ok()?;
+    let segs: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    let idx = segs.iter().position(|s| s.eq_ignore_ascii_case("series"))?;
+    let slug = segs.get(idx + 1)?.trim();
+    let ch_seg = segs.get(idx + 2)?.trim();
+    if slug.is_empty() {
+        return None;
+    }
+    let ch_lower = ch_seg.to_lowercase();
+    let num_str = ch_lower
+        .strip_prefix("chapter-")
+        .or_else(|| ch_lower.strip_prefix("ch-"))
+        .or_else(|| ch_lower.strip_prefix("chapter"))
+        .or_else(|| ch_lower.strip_prefix("ch"))
+        .unwrap_or(&ch_lower);
+    let num: f64 = num_str.parse().ok()?;
+    (num.is_finite() && num >= 0.0).then_some((slug.to_string(), num))
+}
+
+fn extract_stonescape_chapter_from_json(val: &Value, target_num: f64) -> Option<(String, bool)> {
+    let list = val
+        .as_array()
+        .or_else(|| val.get("chapters").and_then(|v| v.as_array()))?;
+    for ch in list {
+        if ch
+            .get("status")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("draft"))
+        {
+            continue;
+        }
+        let num = ch
+            .get("chapterNumber")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+        let Some(n) = num else { continue };
+        if (n - target_num).abs() > 1e-6 {
+            continue;
+        }
+        let cid = ch
+            .get("chapterId")
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|x| x.to_string())))?;
+        let is_free_now = ch.get("isFreeNow").and_then(|v| v.as_bool());
+        let is_purchased = ch.get("isPurchased").and_then(|v| v.as_bool()) == Some(true);
+        let is_paid_mode = ch
+            .get("accessMode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| !m.eq_ignore_ascii_case("free") && is_free_now != Some(true));
+        let locked = (ch.get("locked").and_then(|v| v.as_bool()) == Some(true)
+            || is_free_now == Some(false)
+            || is_paid_mode)
+            && !is_purchased;
+        return Some((cid, locked));
+    }
+    None
+}
+
+async fn extract_stonescape_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let Some((slug, ch_num)) = parse_stonescape_chapter_ref(chapter_url) else {
+        return Ok(vec![]);
+    };
+    let list_url = format!("https://stonescape.xyz/api/series/by-slug/{slug}/chapters");
+    let Ok(list_res) = client
+        .get(&list_url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+    else {
+        return Ok(vec![]);
+    };
+    if !list_res.status().is_success() {
+        return Ok(vec![]);
+    }
+    let Ok(list_json) = list_res.json::<Value>().await else {
+        return Ok(vec![]);
+    };
+    let Some((chapter_id, is_locked)) = extract_stonescape_chapter_from_json(&list_json, ch_num) else {
+        return Ok(vec![]);
+    };
+    if is_locked {
+        return Err(AppError::ChapterLocked(
+            "این چپتر در StoneScape قفل/پولی است و هنوز رایگان نشده است.".to_string(),
+        ));
+    }
+    let pages_url = format!("https://stonescape.xyz/api/chapters/{chapter_id}/pages");
+    let Ok(pages_res) = client
+        .get(&pages_url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+    else {
+        return Ok(vec![]);
+    };
+    if !pages_res.status().is_success() {
+        return Ok(vec![]);
+    }
+    let Ok(pages_json) = pages_res.json::<Value>().await else {
+        return Ok(vec![]);
+    };
+    let raw_pages = pages_json
+        .as_array()
+        .or_else(|| pages_json.get("pages").and_then(|v| v.as_array()))
+        .cloned()
+        .unwrap_or_default();
+    let mut indexed: Vec<(i64, String)> = Vec::new();
+    for (idx, p) in raw_pages.iter().enumerate() {
+        if let Some(raw_u) = p.get("url").and_then(|v| v.as_str()) {
+            let resolved = resolve_url("https://stonescape.xyz/", raw_u.trim());
+            if resolved.starts_with("http") {
+                let order = p.get("pageNumber").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
+                indexed.push((order, resolved));
+            }
+        }
+    }
+    indexed.sort_by_key(|(order, _)| *order);
+    let urls = dedup_strings(indexed.into_iter().map(|(_, u)| u).collect());
+    Ok(urls.into_iter().map(PageItem::Single).collect())
+}
+
+fn extract_roliascan_chapter_id(chapter_url: &str, html: Option<&str>) -> Option<String> {
+    static URL_ID_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)-(\d{3,})/?$").unwrap());
+    static ATTR_ID_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)data-chapter-id\s*=\s*["'](\d+)["']"#).unwrap());
+    if let Some(h) = html {
+        if let Some(caps) = ATTR_ID_RE.captures(h) {
+            return Some(caps[1].to_string());
+        }
+    }
+    URL_ID_RE.captures(chapter_url.trim()).map(|c| c[1].to_string())
+}
+
+fn parse_roliascan_pages_json(val: &Value) -> Vec<PageItem> {
+    if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return vec![];
+    }
+    let Some(arr) = val.get("images").and_then(|v| v.as_array()) else {
+        return vec![];
+    };
+    let urls: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(|s| resolve_url("https://roliascan.com/", s.trim()))
+        .filter(|u| u.starts_with("http"))
+        .collect();
+    dedup_strings(urls).into_iter().map(PageItem::Single).collect()
+}
+
+async fn extract_roliascan_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let mut ch_id = extract_roliascan_chapter_id(chapter_url, None);
+    if ch_id.is_none() {
+        let mut target = chapter_url.to_string();
+        if let Ok(html) = fetch_html_resilient(client, &mut target, "https://roliascan.com/").await {
+            ch_id = extract_roliascan_chapter_id(&target, Some(&html));
+        }
+    }
+    let Some(id) = ch_id else {
+        return Ok(vec![]);
+    };
+    let api_url = format!("https://roliascan.com/auth/chapter-content?chapter_id={id}");
+    let Ok(res) = client
+        .get(&api_url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .header("Referer", chapter_url)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+    else {
+        return Ok(vec![]);
+    };
+    if !res.status().is_success() {
+        return Ok(vec![]);
+    }
+    let Ok(json) = res.json::<Value>().await else {
+        return Ok(vec![]);
+    };
+    Ok(parse_roliascan_pages_json(&json))
+}
+
+fn packer_base_n(mut num: usize, radix: usize) -> String {
+    const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if radix < 2 {
+        return ALPHABET.get(num).map(|&b| (b as char).to_string()).unwrap_or_else(|| "0".into());
+    }
+    let mut digits = Vec::new();
+    loop {
+        let r = num % radix;
+        let ch = if r > 35 {
+            char::from_u32((r + 29) as u32).unwrap_or('0')
+        } else {
+            ALPHABET.get(r).map(|&b| b as char).unwrap_or('0')
+        };
+        digits.push(ch);
+        num /= radix;
+        if num == 0 {
+            break;
+        }
+    }
+    digits.into_iter().rev().collect()
+}
+
+fn parse_rumanhua_pages(html: &str) -> Vec<PageItem> {
+    const KEY_TABLE: [&str; 10] = [
+        "smkhy258", "smkd95fv", "md496952", "cdcsdwq", "vbfsa256",
+        "cawf151c", "cd56cvda", "8kihnt9", "dso15tlo", "5ko6plhy",
+    ];
+    static CONTAINER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)<[^>]*\bclass=["'][^"']*\breaderContainer\b[^"']*["'][^>]*>"#).unwrap()
+    });
+    static DATA_ID_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)\bdata-id=["'](\d+)["']"#).unwrap());
+    static PACKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)\}\s*\(\s*'((?:\\.|[^'\\])*)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'((?:\\.|[^'\\])*)'\s*\.split\('\|'\)").unwrap()
+    });
+    static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\b").unwrap());
+    static TOKEN_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"__c0rst96\s*=\s*["']([^"']+)["']"#).unwrap());
+    static IMG_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)https?://[^"'\s<>]+\.(?:jpg|jpeg|png|webp|avif)(?:\?[^"'\s<>]+)?"#).unwrap()
+    });
+
+    let Some(container) = CONTAINER_RE.find(html).map(|m| m.as_str()) else {
+        return vec![];
+    };
+    let Some(key_idx) = DATA_ID_RE.captures(container).and_then(|c| c[1].parse::<usize>().ok()) else {
+        return vec![];
+    };
+    let Some(key) = KEY_TABLE.get(key_idx).copied() else {
+        return vec![];
+    };
+
+    let unpacked = PACKER_RE
+        .captures(html)
+        .map(|caps| {
+            let payload = caps[1].replace("\\'", "'").replace("\\\\", "\\");
+            let radix = caps[2].parse::<usize>().unwrap_or(10);
+            let count = caps[3].parse::<usize>().unwrap_or(0);
+            let keywords: Vec<&str> = caps[4].split('|').collect();
+            let mut dict = HashMap::new();
+            for (i, kw) in keywords.iter().enumerate().take(count.min(keywords.len())) {
+                if !kw.is_empty() {
+                    dict.insert(packer_base_n(i, radix), *kw);
+                }
+            }
+            if dict.is_empty() {
+                payload
+            } else {
+                WORD_RE
+                    .replace_all(&payload, |c: &regex::Captures| {
+                        let w = &c[0];
+                        dict.get(w).copied().unwrap_or(w).to_string()
+                    })
+                    .into_owned()
+            }
+        })
+        .unwrap_or_default();
+
+    let token = TOKEN_RE
+        .captures(&unpacked)
+        .or_else(|| TOKEN_RE.captures(html))
+        .map(|c| c[1].to_string());
+    let Some(enc_token) = token else {
+        return vec![];
+    };
+
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let decode_b64_padded = |s: &str| -> Option<Vec<u8>> {
+        let mut clean = s.trim().to_string();
+        while !clean.len().is_multiple_of(4) {
+            clean.push('=');
+        }
+        STANDARD.decode(clean.as_bytes()).ok()
+    };
+
+    let mut urls = Vec::new();
+    if let Some(stage1) = decode_b64_padded(&enc_token) {
+        let key_bytes = key.as_bytes();
+        let xored: String = stage1
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b ^ key_bytes[i % key_bytes.len()]) as char)
+            .collect();
+        if let Some(stage2) = decode_b64_padded(&xored) {
+            let decoded = String::from_utf8_lossy(&stage2).into_owned();
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&decoded) {
+                for item in arr {
+                    if let Some(u) = item.as_str() {
+                        if u.starts_with("http://") || u.starts_with("https://") {
+                            urls.push(u.to_string());
+                        }
+                    }
+                }
+            }
+            if urls.is_empty() {
+                for m in IMG_RE.find_iter(&decoded) {
+                    urls.push(m.as_str().to_string());
+                }
+            }
+        }
+    }
+    if urls.is_empty() {
+        for m in IMG_RE.find_iter(&unpacked) {
+            urls.push(m.as_str().to_string());
+        }
+    }
+    dedup_strings(urls).into_iter().map(PageItem::Single).collect()
+}
+
+async fn extract_rumanhua_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let mut target = chapter_url.to_string();
+    let referer = Url::parse(chapter_url)
+        .ok()
+        .map(|u| format!("{}/", u.origin().ascii_serialization()))
+        .unwrap_or_else(|| chapter_url.to_string());
+    let html = fetch_html_resilient(client, &mut target, &referer).await?;
+    Ok(parse_rumanhua_pages(&html))
+}
+
 async fn get_chapter_page_urls(
     client: &Client,
     chapter_url: &str,
@@ -2680,6 +3087,33 @@ async fn get_chapter_page_urls(
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
         .unwrap_or_default();
+
+    if host == "stonescape.xyz" || host.ends_with(".stonescape.xyz") {
+        let pages = extract_stonescape_pages(client, chapter_url).await?;
+        if !pages.is_empty() {
+            return Ok(pages);
+        }
+    }
+
+    if host == "roliascan.com" || host.ends_with(".roliascan.com") {
+        let pages = extract_roliascan_pages(client, chapter_url).await?;
+        if !pages.is_empty() {
+            return Ok(pages);
+        }
+    }
+
+    if host == "dumanwu.com"
+        || host.ends_with(".dumanwu.com")
+        || host == "dumanwu1.com"
+        || host.ends_with(".dumanwu1.com")
+        || host == "rumanhua2.com"
+        || host.ends_with(".rumanhua2.com")
+    {
+        let pages = extract_rumanhua_pages(client, chapter_url).await?;
+        if !pages.is_empty() {
+            return Ok(pages);
+        }
+    }
 
     if host == "mangahub.io" || host.ends_with(".mangahub.io") {
         let pages = extract_mangahub_pages(client, chapter_url).await?;
@@ -3868,17 +4302,7 @@ async fn run_pipeline(
         )
         .await;
 
-    let prefer_worker_pages = Url::parse(&chapter_url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-        .is_some_and(|h| {
-            h == "lusterscans.com"
-                || h.ends_with(".lusterscans.com")
-                || h == "mistscans.org"
-                || h.ends_with(".mistscans.org")
-                || h == "mgread.io"
-                || h.ends_with(".mgread.io")
-        });
+    let prefer_worker_pages = should_prefer_worker_pages(&chapter_url);
 
     let can_use_worker = !args.callback_url.is_empty() && !args.bot_token.is_empty();
     let worker_pages = if prefer_worker_pages && can_use_worker {
@@ -5023,5 +5447,152 @@ mod tests {
         };
         let bytes = fetch_image_bytes(&client, first_img, url).await.expect("image fetch");
         assert!(bytes.len() > 1000 && detect_image_ext(&bytes).is_some());
+    }
+
+    #[test]
+    fn test_new_sources_runner_helpers() {
+        for url in [
+            "https://lunatoons.org/d-day-romance-chapter-9",
+            "https://lunatoons.net/d-day-romance-chapter-9",
+            "https://roliascan.com/read/cultivation-chat-group/ch1-415901/",
+            "https://stonescape.xyz/series/plaything/ch-1",
+            "http://www.rumanhua2.com/OjQucQi/twswhwH.html",
+            "https://dumanwu.com/vzyvCyF/vyzvasRF.html",
+            "http://dumanwu1.com/vzyvCyF/vyzvasRF.html",
+            "https://nyxscans.com/series/the-forgotten-field/chapter-27",
+            "https://luacomic.org/series/i-need-to-raise-my-sister-properly/chapter-171",
+            "https://mangabuff.ru/manga/bezgranichnyi-volshebnik/1/108",
+            "https://aquamanga.io/manga/magic-emperor/chapter-942/",
+        ] {
+            assert!(should_prefer_worker_pages(url), "expected worker prefer for {url}");
+        }
+        assert!(!should_prefer_worker_pages("https://example.com/ch-1"));
+
+        assert_eq!(
+            normalize_chapter_url("https://www.rumanhua2.com/OjQucQi/twswhwH.html"),
+            "http://www.rumanhua2.com/OjQucQi/twswhwH.html"
+        );
+        assert_eq!(
+            normalize_chapter_url("https://dumanwu1.com/vzyvCyF/vyzvasRF.html"),
+            "http://dumanwu1.com/vzyvCyF/vyzvasRF.html"
+        );
+        assert_eq!(
+            normalize_chapter_url("https://lunatoons.org/d-day-romance-chapter-9"),
+            "https://lunatoons.net/d-day-romance-chapter-9"
+        );
+
+        let madarascans_report_modal = r#"<form><option>Locked chapter issue</option></form>"#;
+        assert!(!is_clean_html_locked(madarascans_report_modal));
+        assert!(LUNATOONS_LOCK_RE.is_match("window.__READER_LOCKED__ = true;"));
+        assert!(LUACOMIC_PAID_RE.is_match(r#"{"price":20,"slug":"ch-1"}"#));
+        assert!(!LUACOMIC_PAID_RE.is_match(r#"{"price":0,"slug":"ch-1"}"#));
+    }
+
+    #[test]
+    fn test_stonescape_and_roliascan_parsers() {
+        let ss_json = serde_json::json!({
+            "chapters": [
+                {"chapterId": "c1", "chapterNumber": 1, "accessMode": "free", "isFreeNow": true, "locked": false},
+                {"chapterId": "c2", "chapterNumber": 2.5, "accessMode": "coins", "isFreeNow": false, "locked": true}
+            ]
+        });
+        assert_eq!(
+            extract_stonescape_chapter_from_json(&ss_json, 1.0),
+            Some(("c1".to_string(), false))
+        );
+        assert_eq!(
+            extract_stonescape_chapter_from_json(&ss_json, 2.5),
+            Some(("c2".to_string(), true))
+        );
+
+        assert_eq!(
+            extract_roliascan_chapter_id("https://roliascan.com/read/cultivation-chat-group/ch1-415901/", None),
+            Some("415901".to_string())
+        );
+        assert_eq!(
+            extract_roliascan_chapter_id("https://roliascan.com/read/x/ch1/", Some(r#"<div data-chapter-id="998877"></div>"#)),
+            Some("998877".to_string())
+        );
+        let rolia_json = serde_json::json!({
+            "success": true,
+            "images": ["https://roliascan.org/storage/1.webp", "/storage/2.webp"]
+        });
+        assert_eq!(
+            parse_roliascan_pages_json(&rolia_json),
+            vec![
+                PageItem::Single("https://roliascan.org/storage/1.webp".to_string()),
+                PageItem::Single("https://roliascan.com/storage/2.webp".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_rumanhua_packed_xor_decoder() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let key = b"smkd95fv"; // KEY_TABLE[1]
+        let inner_b64 = STANDARD.encode(r#"["https://img.example/1.jpg","https://img.example/2.jpg"]"#);
+        let xored: Vec<u8> = inner_b64
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ key[i % key.len()])
+            .collect();
+        let token = STANDARD.encode(xored);
+        let html = format!(
+            r#"<div class="readerContainer" data-id="1"></div>
+               <script>eval(function(p,a,c,k,e,d){{return p}}('0 1="{token}";',10,2,'var|__c0rst96'.split('|'),0,{{}}))</script>"#
+        );
+        assert_eq!(
+            parse_rumanhua_pages(&html),
+            vec![
+                PageItem::Single("https://img.example/1.jpg".to_string()),
+                PageItem::Single("https://img.example/2.jpg".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_new_sources_extract_live() {
+        let client = Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let cases = [
+            ("stonescape", "https://stonescape.xyz/series/plaything/ch-1", 10usize),
+            ("roliascan", "https://roliascan.com/read/cultivation-chat-group/ch1-415901/", 3),
+            ("lunatoons", "https://lunatoons.net/d-day-romance-chapter-9", 3),
+            ("rumanhua2", "http://www.rumanhua2.com/OjQucQi/twswhwH.html", 10),
+            ("nyxscans", "https://nyxscans.com/series/the-forgotten-field/chapter-27", 10),
+            ("luacomic", "https://luacomic.org/series/i-need-to-raise-my-sister-properly/chapter-171", 5),
+            ("mangabuff", "https://mangabuff.ru/manga/bezgranichnyi-volshebnik/1/108", 5),
+            ("aquamanga", "https://aquamanga.io/manga/magic-emperor/chapter-942/", 3),
+            ("madarascans", "https://madarascans.net/the-beginning-after-the-end-chapter-259/", 5),
+        ];
+
+        for (name, url, min_pages) in cases {
+            let pages = get_chapter_page_urls(&client, url, tmp.path())
+                .await
+                .unwrap_or_else(|e| panic!("{name} failed: {e:?}"));
+            assert!(
+                pages.len() >= min_pages,
+                "{name} expected >= {min_pages} pages, got {}",
+                pages.len()
+            );
+            let PageItem::Single(first_img) = &pages[0] else {
+                panic!("{name} expected Single page");
+            };
+            println!("[live] {name}: {} pages, first={first_img}", pages.len());
+        }
+
+        let locked_res = get_chapter_page_urls(
+            &client,
+            "https://lunatoons.net/d-day-romance-chapter-12",
+            tmp.path(),
+        )
+        .await;
+        assert!(
+            matches!(locked_res, Err(AppError::ChapterLocked(_))),
+            "expected lunatoons ch 12 locked, got {locked_res:?}"
+        );
     }
 }
