@@ -3454,14 +3454,37 @@ fn stitch_horizontal(image_bytes_list: &[Vec<u8>]) -> Option<Vec<u8>> {
     }
 }
 
-async fn fetch_image_bytes(client: &Client, url: &str, referer: &str) -> Option<Vec<u8>> {
-    let mut current_url = url.to_string();
-    let effective_referer = if url.contains("image-comic.pstatic.net") {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkerProxyConfig {
+    origin: String,
+    bot_token: String,
+}
+
+fn build_worker_proxy_config(callback_url: &str, bot_token: &str) -> Option<WorkerProxyConfig> {
+    let token = bot_token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let origin = Url::parse(callback_url.trim())
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|o| o.starts_with("http://") || o.starts_with("https://"))
+        .unwrap_or_else(|| "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev".to_string());
+    Some(WorkerProxyConfig {
+        origin,
+        bot_token: token.to_string(),
+    })
+}
+
+fn effective_image_referer<'a>(url: &str, fallback_referer: &'a str) -> &'a str {
+    if url.contains("image-comic.pstatic.net") {
         "https://comic.naver.com"
     } else if url.contains("bzcdn.net") {
         "https://www.twbzmg.com/"
     } else if url.contains("storage.hivetoon.com") || url.contains("hivetoons.org") {
         "https://hivetoons.org/"
+    } else if url.contains("luacomic.org") {
+        "https://luacomic.org/"
     } else if url.contains("acimg.cn") {
         "https://ac.qq.com/"
     } else if url.contains("magustoon.org") {
@@ -3469,8 +3492,23 @@ async fn fetch_image_bytes(client: &Client, url: &str, referer: &str) -> Option<
     } else if url.contains("mghcdn.com") {
         "https://mangahub.io/"
     } else {
-        referer
-    };
+        fallback_referer
+    }
+}
+
+async fn fetch_image_bytes(client: &Client, url: &str, referer: &str) -> Option<Vec<u8>> {
+    fetch_image_bytes_with_proxy(client, url, referer, None).await
+}
+
+async fn fetch_image_bytes_with_proxy(
+    client: &Client,
+    url: &str,
+    referer: &str,
+    proxy: Option<&WorkerProxyConfig>,
+) -> Option<Vec<u8>> {
+    let mut current_url = url.to_string();
+    let effective_referer = effective_image_referer(url, referer);
+    let mut got_forbidden = false;
     for attempt in 0..3 {
         let req_timeout = if attempt == 0 {
             Duration::from_secs(6)
@@ -3508,8 +3546,13 @@ async fn fetch_image_bytes(client: &Client, url: &str, referer: &str) -> Option<
                             return Some(bytes.to_vec());
                         }
                     }
-                } else if attempt == 0 {
-                    eprintln!("[AmoDL] Image HTTP {status} for {current_url}");
+                } else {
+                    if status.as_u16() == 403 {
+                        got_forbidden = true;
+                    }
+                    if attempt == 0 {
+                        eprintln!("[AmoDL] Image HTTP {status} for {current_url}");
+                    }
                 }
             }
             Err(e) => {
@@ -3525,18 +3568,22 @@ async fn fetch_image_bytes(client: &Client, url: &str, referer: &str) -> Option<
         }
         tokio::time::sleep(Duration::from_millis(200 * (attempt + 1))).await;
     }
-    if url.contains("storage.hivetoon.com") {
-        if let Ok(res) = client
-            .get("https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/image-proxy")
-            .query(&[("url", url), ("ref", "https://hivetoons.org/")])
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-        {
-            if res.status().is_success() {
-                if let Ok(bytes) = res.bytes().await {
-                    if bytes.len() >= 32 {
-                        return Some(bytes.to_vec());
+    if got_forbidden || url.contains("storage.hivetoon.com") || url.contains("luacomic.org") {
+        if let Some(cfg) = proxy {
+            let proxy_endpoint = format!("{}/api/image-proxy", cfg.origin);
+            if let Ok(res) = client
+                .get(&proxy_endpoint)
+                .header("Authorization", format!("Bearer {}", cfg.bot_token))
+                .query(&[("url", url), ("ref", effective_referer)])
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+            {
+                if res.status().is_success() {
+                    if let Ok(bytes) = res.bytes().await {
+                        if bytes.len() >= 32 {
+                            return Some(bytes.to_vec());
+                        }
                     }
                 }
             }
@@ -3552,13 +3599,14 @@ async fn download_single_image(
     index: usize,
     output_dir: &Path,
     referer: &str,
+    proxy: Option<&WorkerProxyConfig>,
 ) -> Option<PathBuf> {
     let _permit = sem.acquire().await.ok()?;
     match item {
         PageItem::Strips(part_urls) => {
             let mut strip_bytes = Vec::with_capacity(part_urls.len());
             for part_url in part_urls {
-                let bytes = fetch_image_bytes(client, &part_url, referer).await?;
+                let bytes = fetch_image_bytes_with_proxy(client, &part_url, referer, proxy).await?;
                 strip_bytes.push(bytes);
             }
             let stitched = tokio::task::spawn_blocking(move || stitch_horizontal(&strip_bytes))
@@ -3569,7 +3617,7 @@ async fn download_single_image(
             Some(filepath)
         }
         PageItem::Single(url) => {
-            let bytes = fetch_image_bytes(client, &url, referer).await?;
+            let bytes = fetch_image_bytes_with_proxy(client, &url, referer, proxy).await?;
             let ext = detect_image_ext(&bytes)?;
             let filepath = output_dir.join(format!("{index:04}{ext}"));
             fs::write(&filepath, bytes).ok()?;
@@ -3582,6 +3630,15 @@ async fn download_all_images_cffi(
     page_urls: &[PageItem],
     referer: &str,
     output_dir: &Path,
+) -> Vec<PathBuf> {
+    download_all_images_cffi_with_proxy(page_urls, referer, output_dir, None).await
+}
+
+async fn download_all_images_cffi_with_proxy(
+    page_urls: &[PageItem],
+    referer: &str,
+    output_dir: &Path,
+    proxy: Option<&WorkerProxyConfig>,
 ) -> Vec<PathBuf> {
     let mut items = Vec::new();
     for (idx, p) in page_urls.iter().enumerate() {
@@ -3598,6 +3655,8 @@ async fn download_all_images_cffi(
         "items": items,
         "referer": clean_referer,
         "output_dir": output_dir.to_str().unwrap_or(""),
+        "worker_origin": proxy.map(|p| p.origin.as_str()).unwrap_or(""),
+        "bot_token": proxy.map(|p| p.bot_token.as_str()).unwrap_or(""),
     });
 
     let py_code = r#"
@@ -3619,6 +3678,8 @@ data = json.load(sys.stdin)
 items = data.get("items", [])
 referer = data.get("referer", "")
 out_dir = data.get("output_dir", "")
+worker_origin = data.get("worker_origin", "").rstrip("/")
+bot_token = data.get("bot_token", "")
 os.makedirs(out_dir, exist_ok=True)
 
 def detect_ext(content):
@@ -3638,6 +3699,8 @@ async def main():
                 eff_ref = referer
                 if "storage.hivetoon.com" in url or "hivetoons.org" in url:
                     eff_ref = "https://hivetoons.org/"
+                elif "luacomic.org" in url:
+                    eff_ref = "https://luacomic.org/"
                 headers = {
                     "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
                     "Sec-Fetch-Dest": "image",
@@ -3661,9 +3724,14 @@ async def main():
                             with open(fn, "wb") as f:
                                 f.write(r.content)
                             return fn
-                        elif r.status_code == 403 and "storage.hivetoon.com" in url:
-                            proxy_url = f"https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/image-proxy?url={url}&ref=https://hivetoons.org/"
-                            r2 = await s.get(proxy_url, timeout=20)
+                        elif r.status_code == 403 and worker_origin and bot_token:
+                            proxy_url = f"{worker_origin}/api/image-proxy"
+                            r2 = await s.get(
+                                proxy_url,
+                                params={"url": url, "ref": eff_ref},
+                                headers={"Authorization": f"Bearer {bot_token}"},
+                                timeout=20,
+                            )
                             if r2.status_code == 200 and len(r2.content) >= 32:
                                 ext = detect_ext(r2.content) or ".webp"
                                 fn = os.path.join(out_dir, f"{idx:04d}{ext}")
@@ -3747,6 +3815,7 @@ async fn download_all_images(
     output_dir: &Path,
     progress: Arc<TelegramProgress>,
     client: &Client,
+    proxy: Option<&WorkerProxyConfig>,
 ) -> Vec<PathBuf> {
     let page_urls_backup = page_urls.clone();
     let total = page_urls.len();
@@ -3762,10 +3831,19 @@ async fn download_all_images(
         let client_c = client.clone();
         let out_dir = output_dir.to_path_buf();
         let ref_str = referer.to_string();
+        let proxy_c = proxy.cloned();
 
         handles.push(tokio::spawn(async move {
-            let res =
-                download_single_image(&client_c, &sem_c, item, idx + 1, &out_dir, &ref_str).await;
+            let res = download_single_image(
+                &client_c,
+                &sem_c,
+                item,
+                idx + 1,
+                &out_dir,
+                &ref_str,
+                proxy_c.as_ref(),
+            )
+            .await;
             let done = {
                 let mut c = comp_c.lock().await;
                 *c += 1;
@@ -3814,7 +3892,13 @@ async fn download_all_images(
                 false,
             )
             .await;
-        let cffi_files = download_all_images_cffi(&page_urls_backup, referer, output_dir).await;
+        let cffi_files = download_all_images_cffi_with_proxy(
+            &page_urls_backup,
+            referer,
+            output_dir,
+            proxy,
+        )
+        .await;
         if cffi_files.len() > files.len() {
             println!(
                 "[AmoDL] Browser impersonation fallback retrieved {}/{} images",
@@ -4430,12 +4514,14 @@ async fn run_pipeline(
         };
     }
 
+    let proxy_cfg = build_worker_proxy_config(&args.callback_url, &args.bot_token);
     let mut images = download_all_images(
         pages,
         &chapter_url,
         &img_dir,
         Arc::clone(&progress),
         client,
+        proxy_cfg.as_ref(),
     )
     .await;
     let images_count = images.len();
@@ -5486,6 +5572,19 @@ mod tests {
         assert!(LUNATOONS_LOCK_RE.is_match("window.__READER_LOCKED__ = true;"));
         assert!(LUACOMIC_PAID_RE.is_match(r#"{"price":20,"slug":"ch-1"}"#));
         assert!(!LUACOMIC_PAID_RE.is_match(r#"{"price":0,"slug":"ch-1"}"#));
+
+        assert_eq!(
+            effective_image_referer("https://media.luacomic.org/file/V4IKlhs/01.jpg", "https://example.com/"),
+            "https://luacomic.org/"
+        );
+        assert_eq!(
+            build_worker_proxy_config("https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/download-callback", "tok123"),
+            Some(WorkerProxyConfig {
+                origin: "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev".to_string(),
+                bot_token: "tok123".to_string(),
+            })
+        );
+        assert_eq!(build_worker_proxy_config("https://example.com/cb", "   "), None);
     }
 
     #[test]
