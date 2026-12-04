@@ -3139,6 +3139,14 @@ fn extract_balanced_json_slice(s: &str, open_idx: usize, open_ch: char, close_ch
     None
 }
 
+fn is_reimanga_login_required(html: &str) -> bool {
+    let unescaped = html.replace(r#"\""#, "\"");
+    unescaped.contains(r#""login_required":true"#)
+        || unescaped.contains(r#""login_only":1"#)
+        || unescaped.contains(r#""login_only":true"#)
+        || unescaped.contains(r#""readerNonce":null"#)
+}
+
 fn extract_reimanga_handoff(html: &str) -> Option<(i64, i64, String)> {
     let unescaped = html.replace(r#"\""#, "\"");
     let nonce_key_idx = unescaped.find(r#""readerNonce""#)?;
@@ -3251,6 +3259,11 @@ async fn extract_reimanga_pages(client: &Client, chapter_url: &str) -> Result<Ve
                     .to_string(),
             ));
         }
+        if is_reimanga_login_required(&html) {
+            return Err(AppError::ChapterLocked(
+                "این چپتر در ReiManga قفل است (نیازمند ورود به حساب کاربری).".to_string(),
+            ));
+        }
         return Ok(vec![]);
     };
 
@@ -3273,6 +3286,17 @@ async fn extract_reimanga_pages(client: &Client, chapter_url: &str) -> Result<Ve
         return Ok(vec![]);
     };
 
+    if matches!(ticket_res.status().as_u16(), 401 | 403) {
+        let body = ticket_res.text().await.unwrap_or_default();
+        if body.contains("login") {
+            return Err(AppError::ChapterLocked(
+                "این چپتر در ReiManga قفل است (نیازمند ورود به حساب کاربری).".to_string(),
+            ));
+        }
+        return Err(AppError::CloudflareBlocked(
+            "دسترسی به ریدر ReiManga مسدود شده است.".to_string(),
+        ));
+    }
     if !ticket_res.status().is_success() {
         return Ok(vec![]);
     }
@@ -5939,6 +5963,10 @@ mod tests {
 
         let r2_html = r#"<script>self.__next_f.push([1,"5:[{\"images\":[{\"page_number\":1,\"image_url\":\"\",\"storage\":\"r2-pack\"},{\"page_number\":2,\"image_url\":null,\"storage\":\"r2-pack\"}]}]"])</script>"#;
         assert_eq!(extract_reimanga_images_from_html(r2_html), (vec![], true));
+
+        let login_html = r#"<script>self.__next_f.push([1,"5:[\"$\",\"$L15\",null,{\"chapter\":{\"mangaId\":104718,\"chapterId\":100176206},\"readerNonce\":null,\"handoffLevel\":\"members\"}]"])</script>"#;
+        assert!(is_reimanga_login_required(login_html));
+        assert_eq!(extract_reimanga_handoff(login_html), None);
     }
 
     #[tokio::test]
