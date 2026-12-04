@@ -52,7 +52,7 @@
   },
   "pages": {
     "url": "{chapterUrl}",
-    "image_selector": "img",
+    "image_selector": "img.r-page-img",
     "image_attr": "src"
   },
   "config": {

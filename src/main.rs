@@ -49,7 +49,7 @@ static AJAX_RE_FALLBACK: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static LOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:this chapter is locked|chapter is locked|\blocked chapter\b|premium chapter|please purchase it to read|unlock to continue reading|sign in to unlock|unlocking grants permanent access|unlock this (?:exciting )?chapter|unlock(?:s)? for \d+ coins?|cost to unlock|fast pass chapter|early access chapter|get coins to unlock|coins to read|(?:\\"|")isRedacted(?:\\"|")\s*:\s*true)"#).unwrap()
+    Regex::new(r#"(?i)(?:this chapter is locked|chapter is locked|\blocked chapter\b|premium chapter|please purchase it to read|unlock to continue reading|sign in to unlock|unlocking grants permanent access|unlock this (?:exciting )?chapter|unlock\s+(?:it|this(?:\s+exciting)?\s+chapter)\s+with\s+coins?|unlock(?:s)? for \d+ coins?|cost to unlock|fast pass chapter|early access chapter|get coins to unlock|coins to read|(?:\\"|")isRedacted(?:\\"|")\s*:\s*true)"#).unwrap()
 });
 
 static LOCKED_ISSUE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -953,20 +953,73 @@ fn extract_ts_reader_pages(html: &str, chapter_url: &str) -> Result<Vec<String>,
     Ok(vec![])
 }
 
+fn parse_pages_api_response(
+    data: &Value,
+    base_url: &str,
+    items_path: &str,
+    img_field: Option<&str>,
+) -> Result<Vec<PageItem>, AppError> {
+    let mut cur = data;
+    for p in items_path.split('.') {
+        if let Some(next) = cur.get(p) {
+            cur = next;
+        } else {
+            return Ok(vec![]);
+        }
+    }
+
+    let mut urls = Vec::new();
+    if let Some(arr) = cur.as_array() {
+        for it in arr {
+            if let Some(s) = it.as_str() {
+                let u = s.trim();
+                if !u.is_empty() {
+                    urls.push(resolve_url(base_url, u));
+                }
+            } else if let (Some(field), Some(obj)) = (img_field, it.as_object()) {
+                if let Some(s) = obj.get(field).and_then(|v| v.as_str()) {
+                    let u = s.trim();
+                    if !u.is_empty() {
+                        urls.push(resolve_url(base_url, u));
+                    }
+                }
+            }
+        }
+    }
+
+    if urls.is_empty() {
+        let requires_purchase = data.get("requiresPurchase").and_then(|v| v.as_bool()) == Some(true)
+            || data.get("requires_purchase").and_then(|v| v.as_bool()) == Some(true);
+        let is_locked = data.get("isLocked").and_then(|v| v.as_bool()) == Some(true)
+            || data.get("is_locked").and_then(|v| v.as_bool()) == Some(true)
+            || data.get("locked").and_then(|v| v.as_bool()) == Some(true);
+        let is_not_free = data.get("isFree").and_then(|v| v.as_bool()) == Some(false)
+            || data.get("is_free").and_then(|v| v.as_bool()) == Some(false);
+        if requires_purchase || is_locked || is_not_free {
+            return Err(AppError::ChapterLocked(
+                "این چپتر قفل/پولی (نیازمند سکه یا خرید) است و هنوز رایگان نشده است."
+                    .to_string(),
+            ));
+        }
+    }
+
+    Ok(dedup_strings(urls).into_iter().map(PageItem::Single).collect())
+}
+
 async fn extract_pages_api(
     client: &Client,
     chapter_url: &str,
     manifest: &Value,
-) -> Vec<PageItem> {
+) -> Result<Vec<PageItem>, AppError> {
     let Some(pages_api) = manifest.pointer("/config/pagesApi") else {
-        return vec![];
+        return Ok(vec![]);
     };
     if pages_api
         .get("jsDecoder")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        return vec![];
+        return Ok(vec![]);
     }
 
     let url_parts: Vec<&str> = chapter_url.trim_end_matches('/').split('/').collect();
@@ -983,7 +1036,7 @@ async fn extract_pages_api(
         .trim_end_matches('/');
 
     let Some(url_tpl) = pages_api.get("url").and_then(|v| v.as_str()) else {
-        return vec![];
+        return Ok(vec![]);
     };
 
     let api_url = url_tpl
@@ -1022,51 +1075,23 @@ async fn extract_pages_api(
         .send()
         .await
     else {
-        return vec![];
+        return Ok(vec![]);
     };
 
     if !res.status().is_success() {
-        return vec![];
+        return Ok(vec![]);
     }
 
     let Ok(data) = res.json::<Value>().await else {
-        return vec![];
+        return Ok(vec![]);
     };
 
     let items_path = pages_api
         .get("items")
         .and_then(|v| v.as_str())
         .unwrap_or("data");
-    let mut cur = &data;
-    for p in items_path.split('.') {
-        if let Some(next) = cur.get(p) {
-            cur = next;
-        } else {
-            return vec![];
-        }
-    }
-
-    let mut urls = Vec::new();
-    if let Some(arr) = cur.as_array() {
-        let img_field = pages_api.get("image_field").and_then(|v| v.as_str());
-        for it in arr {
-            if let Some(s) = it.as_str() {
-                let u = s.trim();
-                if !u.is_empty() {
-                    urls.push(resolve_url(base_url, u));
-                }
-            } else if let (Some(field), Some(obj)) = (img_field, it.as_object()) {
-                if let Some(s) = obj.get(field).and_then(|v| v.as_str()) {
-                    let u = s.trim();
-                    if !u.is_empty() {
-                        urls.push(resolve_url(base_url, u));
-                    }
-                }
-            }
-        }
-    }
-
-    dedup_strings(urls).into_iter().map(PageItem::Single).collect()
+    let img_field = pages_api.get("image_field").and_then(|v| v.as_str());
+    parse_pages_api_response(&data, base_url, items_path, img_field)
 }
 
 fn extract_valir_or_rsc_pages(html_text: &str, base_url: &str) -> Vec<String> {
@@ -1416,7 +1441,7 @@ async fn extract_html_pages(
 ) -> Result<Vec<PageItem>, AppError> {
     if let Some(m) = manifest {
         if m.pointer("/config/pagesApi").is_some() {
-            let api_pages = extract_pages_api(client, &chapter_url, m).await;
+            let api_pages = extract_pages_api(client, &chapter_url, m).await?;
             if !api_pages.is_empty() {
                 return Ok(api_pages);
             }
@@ -1528,7 +1553,7 @@ async fn extract_html_pages(
 
     let candidates: &[(&str, &[&str])] = &[
         (
-            "img[data-reader-page-image], [data-reader-page-image] img, img[data-reader-index], [data-reader-index] img, img[data-comic-page='true']",
+            "img[data-reader-page-image], [data-reader-page-image] img, img[data-reader-index], [data-reader-index] img, img[data-comic-page='true'], img.r-page-img",
             &["src", "data-src", "data-original-src", "data-original", "data-lazy-src"],
         ),
         (
@@ -5648,6 +5673,45 @@ mod tests {
                 PageItem::Single("https://img.example/2.jpg".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn test_qimanga_locked_and_manifest_selector() {
+        let manifests = load_manifests(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let manifest = find_matching_manifest(
+            &manifests,
+            "https://qimanga.com/series/me-im-the-strongest-forbidden-spellcaster-in-history/chapter-94",
+        )
+        .expect("qimanga-com.pcext.json should load");
+        assert_eq!(
+            manifest.pointer("/pages/image_selector").and_then(|v| v.as_str()),
+            Some("img.r-page-img")
+        );
+
+        let locked_api = serde_json::json!({
+            "price": 50,
+            "isFree": false,
+            "requiresPurchase": true,
+            "images": []
+        });
+        assert!(matches!(
+            parse_pages_api_response(&locked_api, "https://qimanga.com", "images", Some("url")),
+            Err(AppError::ChapterLocked(_))
+        ));
+
+        let free_api = serde_json::json!({
+            "isFree": true,
+            "requiresPurchase": false,
+            "images": [{"url": "https://media.qimanga.com/p1.webp"}]
+        });
+        assert_eq!(
+            parse_pages_api_response(&free_api, "https://qimanga.com", "images", Some("url")).unwrap(),
+            vec![PageItem::Single("https://media.qimanga.com/p1.webp".to_string())]
+        );
+
+        assert!(is_clean_html_locked(
+            r#"<meta name="description" content="Read Chapter 94. Premium chapter: unlock it with coins.">"#
+        ));
     }
 
     #[tokio::test]
