@@ -3103,6 +3103,205 @@ async fn extract_rumanhua_pages(client: &Client, chapter_url: &str) -> Result<Ve
     Ok(parse_rumanhua_pages(&html))
 }
 
+fn extract_balanced_json_slice(s: &str, open_idx: usize, open_ch: char, close_ch: char) -> Option<&str> {
+    let tail = s.get(open_idx..)?;
+    if !tail.starts_with(open_ch) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (rel_idx, ch) in tail.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_string = !in_string;
+            continue;
+        }
+        if in_string {
+            continue;
+        }
+        if ch == open_ch {
+            depth += 1;
+        } else if ch == close_ch {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(&tail[..=rel_idx]);
+            }
+        }
+    }
+    None
+}
+
+fn extract_reimanga_handoff(html: &str) -> Option<(i64, i64, String)> {
+    let unescaped = html.replace(r#"\""#, "\"");
+    let nonce_key_idx = unescaped.find(r#""readerNonce""#)?;
+    let after_key = unescaped[nonce_key_idx + r#""readerNonce""#.len()..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    let quote_start = after_colon.strip_prefix('"')?;
+    let nonce_end = quote_start.find('"')?;
+    let reader_nonce = quote_start[..nonce_end].trim().to_string();
+    if reader_nonce.is_empty() {
+        return None;
+    }
+
+    let prefix_start = nonce_key_idx.saturating_sub(1600);
+    let prefix = &unescaped[prefix_start..nonce_key_idx];
+    let ch_key_idx = prefix.rfind(r#""chapter""#)?;
+    let brace_rel = prefix[ch_key_idx..].find('{')?;
+    let ch_json_str = extract_balanced_json_slice(prefix, ch_key_idx + brace_rel, '{', '}')?;
+    let ch_val: Value = serde_json::from_str(ch_json_str).ok()?;
+    let manga_id = ch_val.get("mangaId").and_then(|v| v.as_i64()).filter(|&n| n > 0)?;
+    let chapter_id = ch_val.get("chapterId").and_then(|v| v.as_i64()).filter(|&n| n > 0)?;
+    Some((manga_id, chapter_id, reader_nonce))
+}
+
+fn extract_reimanga_images_from_html(html: &str) -> (Vec<String>, bool) {
+    let unescaped = html.replace(r#"\""#, "\"");
+    let mut search_from = 0usize;
+    let mut has_r2_pack = false;
+    let mut collected: Vec<(i64, String)> = Vec::new();
+
+    while let Some(rel_key) = unescaped[search_from..].find(r#""images""#) {
+        let key_abs = search_from + rel_key;
+        search_from = key_abs + r#""images""#.len();
+        let after_key = unescaped[search_from..].trim_start();
+        let Some(after_colon) = after_key.strip_prefix(':') else {
+            continue;
+        };
+        let after_ws = after_colon.trim_start();
+        if !after_ws.starts_with('[') {
+            continue;
+        }
+        let arr_abs = unescaped.len() - after_ws.len();
+        let Some(arr_slice) = extract_balanced_json_slice(&unescaped, arr_abs, '[', ']') else {
+            continue;
+        };
+        let Ok(items) = serde_json::from_str::<Vec<Value>>(arr_slice) else {
+            continue;
+        };
+        for (idx, item) in items.iter().enumerate() {
+            if item.get("storage").and_then(|v| v.as_str()) == Some("r2-pack") {
+                has_r2_pack = true;
+            }
+            if let Some(raw_url) = item.get("image_url").and_then(|v| v.as_str()) {
+                let trimmed = raw_url.trim();
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    let page_num = item
+                        .get("page_number")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(idx as i64 + 1);
+                    collected.push((page_num, trimmed.to_string()));
+                }
+            }
+        }
+        if !collected.is_empty() {
+            break;
+        }
+    }
+
+    collected.sort_by_key(|(page, _)| *page);
+    let urls = dedup_strings(collected.into_iter().map(|(_, u)| u).collect());
+    (urls, has_r2_pack)
+}
+
+fn is_safe_public_reader_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_lowercase()) else {
+        return false;
+    };
+    if host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" || host.contains(':') {
+        return false;
+    }
+    if host.starts_with("192.168.") || host.starts_with("10.") || host.starts_with("169.254.") {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        if ip.is_private() || ip.is_loopback() || ip.is_link_local() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn extract_reimanga_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let mut target = chapter_url.to_string();
+    let html = fetch_html_resilient(client, &mut target, "https://reimanga.net/").await?;
+
+    let (direct_urls, direct_r2_pack) = extract_reimanga_images_from_html(&html);
+    if !direct_urls.is_empty() {
+        return Ok(direct_urls.into_iter().map(PageItem::Single).collect());
+    }
+
+    let Some((manga_id, chapter_id, nonce)) = extract_reimanga_handoff(&html) else {
+        if direct_r2_pack {
+            return Err(AppError::CloudflareBlocked(
+                "چپترهای r2-pack در ReiManga پشت سیستم ضدربات و Turnstile هستند و دانلود خودکار آن‌ها پشتیبانی نمی‌شود."
+                    .to_string(),
+            ));
+        }
+        return Ok(vec![]);
+    };
+
+    let Ok(ticket_res) = client
+        .post("https://reimanga.net/api/reader/ticket")
+        .header("User-Agent", USER_AGENT)
+        .header("Content-Type", "application/json")
+        .header("Origin", "https://reimanga.net")
+        .header("Referer", &target)
+        .json(&json!({
+            "chapterId": chapter_id,
+            "mangaId": manga_id,
+            "nonce": nonce,
+            "src": "handoff",
+        }))
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+    else {
+        return Ok(vec![]);
+    };
+
+    if !ticket_res.status().is_success() {
+        return Ok(vec![]);
+    }
+    let Ok(ticket_json) = ticket_res.json::<Value>().await else {
+        return Ok(vec![]);
+    };
+    let Some(mut reader_url) = ticket_json
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|u| is_safe_public_reader_url(u))
+    else {
+        return Ok(vec![]);
+    };
+
+    let reader_html = fetch_html_resilient(client, &mut reader_url, "https://reimanga.net/").await?;
+    let (urls, has_r2_pack) = extract_reimanga_images_from_html(&reader_html);
+    if !urls.is_empty() {
+        return Ok(urls.into_iter().map(PageItem::Single).collect());
+    }
+    if has_r2_pack {
+        return Err(AppError::CloudflareBlocked(
+            "چپترهای r2-pack در ReiManga پشت سیستم ضدربات و Turnstile هستند و دانلود خودکار آن‌ها پشتیبانی نمی‌شود."
+                .to_string(),
+        ));
+    }
+    Ok(vec![])
+}
+
 async fn get_chapter_page_urls(
     client: &Client,
     chapter_url: &str,
@@ -3112,6 +3311,10 @@ async fn get_chapter_page_urls(
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
         .unwrap_or_default();
+
+    if host == "reimanga.net" || host.ends_with(".reimanga.net") {
+        return extract_reimanga_pages(client, chapter_url).await;
+    }
 
     if host == "stonescape.xyz" || host.ends_with(".stonescape.xyz") {
         let pages = extract_stonescape_pages(client, chapter_url).await?;
@@ -5712,6 +5915,58 @@ mod tests {
         assert!(is_clean_html_locked(
             r#"<meta name="description" content="Read Chapter 94. Premium chapter: unlock it with coins.">"#
         ));
+    }
+
+    #[test]
+    fn test_reimanga_handoff_and_storage_modes() {
+        let handoff_html = r#"<script>self.__next_f.push([1,"5:[\"$\",\"$L15\",null,{\"chapter\":{\"mangaId\":104718,\"chapterId\":100176206,\"chapterNumber\":\"44\"},\"readerNonce\":\"AQWgTEST_NONCE\",\"handoffLevel\":\"members\"}]\n"])</script>"#;
+        assert_eq!(
+            extract_reimanga_handoff(handoff_html),
+            Some((104718, 100176206, "AQWgTEST_NONCE".to_string()))
+        );
+
+        let sbox_html = r#"<script>self.__next_f.push([1,"5:[{\"images\":[{\"page_number\":2,\"image_url\":\"https://img.reimanga.net/sbox/100176206/sp/2.webp\",\"storage\":\"sbox\"},{\"page_number\":1,\"image_url\":\"https://img.reimanga.net/sbox/100176206/sp/1.webp\",\"storage\":\"sbox\"}]}]"])</script>"#;
+        assert_eq!(
+            extract_reimanga_images_from_html(sbox_html),
+            (
+                vec![
+                    "https://img.reimanga.net/sbox/100176206/sp/1.webp".to_string(),
+                    "https://img.reimanga.net/sbox/100176206/sp/2.webp".to_string(),
+                ],
+                false,
+            )
+        );
+
+        let r2_html = r#"<script>self.__next_f.push([1,"5:[{\"images\":[{\"page_number\":1,\"image_url\":\"\",\"storage\":\"r2-pack\"},{\"page_number\":2,\"image_url\":null,\"storage\":\"r2-pack\"}]}]"])</script>"#;
+        assert_eq!(extract_reimanga_images_from_html(r2_html), (vec![], true));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_reimanga_extract_live() {
+        let client = Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let sbox_pages = get_chapter_page_urls(
+            &client,
+            "https://reimanga.net/manga/my-possession-became-a-ghost-story-104718/100176206",
+            tmp.path(),
+        )
+        .await
+        .expect("sbox chapter 44 should resolve");
+        assert_eq!(sbox_pages.len(), 28);
+        println!("[live] reimanga ch44 (sbox): {} pages, first={:?}", sbox_pages.len(), sbox_pages[0]);
+
+        let r2_res = get_chapter_page_urls(
+            &client,
+            "https://reimanga.net/manga/my-possession-became-a-ghost-story-104718/100229166",
+            tmp.path(),
+        )
+        .await;
+        assert!(
+            matches!(r2_res, Err(AppError::CloudflareBlocked(_))),
+            "expected r2-pack chapter 45 CloudflareBlocked guard notice, got {r2_res:?}"
+        );
+        println!("[live] reimanga ch45 (r2-pack): {r2_res:?}");
     }
 
     #[tokio::test]
