@@ -3326,6 +3326,557 @@ async fn extract_reimanga_pages(client: &Client, chapter_url: &str) -> Result<Ve
     Ok(vec![])
 }
 
+fn is_ridibooks_host(host: &str) -> bool {
+    matches!(
+        host.to_lowercase().as_str(),
+        "ridibooks.com"
+            | "www.ridibooks.com"
+            | "view.ridibooks.com"
+            | "ridi.com"
+            | "www.ridi.com"
+            | "view.ridi.com"
+    )
+}
+
+fn parse_ridibooks_book_id(chapter_url: &str) -> Option<String> {
+    let parsed = Url::parse(chapter_url.trim()).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !is_ridibooks_host(host) {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("books")) {
+        if let Some(id) = segs.get(1).copied().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) {
+            return Some(id.to_string());
+        }
+    }
+    if parsed.path().eq_ignore_ascii_case("/v2/Detail") || parsed.path().eq_ignore_ascii_case("/v2/Detail/") {
+        if let Some((_, id)) = parsed.query_pairs().find(|(k, _)| k == "id") {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_ridibooks_generate_response(val: &Value) -> Result<Vec<PageItem>, AppError> {
+    if val.get("success").and_then(|v| v.as_bool()) == Some(true) {
+        let mut urls = Vec::new();
+        if let Some(pages) = val.pointer("/data/pages").and_then(|v| v.as_array()) {
+            for p in pages {
+                if let Some(src) = p.get("src").and_then(|v| v.as_str()).map(str::trim) {
+                    if src.starts_with("http://") || src.starts_with("https://") {
+                        urls.push(src.to_string());
+                    }
+                }
+            }
+        }
+        let deduped = dedup_strings(urls);
+        if !deduped.is_empty() {
+            return Ok(deduped.into_iter().map(PageItem::Single).collect());
+        }
+        if val
+            .pointer("/data/spines")
+            .and_then(|v| v.as_array())
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(AppError::Other(
+                "این اثر در Ridibooks رمان متنی (EPUB) است و فقط کمیک/وبتون پشتیبانی می‌شود.".to_string(),
+            ));
+        }
+        return Ok(vec![]);
+    }
+
+    let err_code = val
+        .pointer("/error/code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_uppercase();
+    match err_code.as_str() {
+        "NOT_AUTHORIZED" => Err(AppError::ChapterLocked(
+            "این چپتر در Ridibooks قفل است (نیازمند ورود به حساب کاربری / تایید سن ۱۹+ است).".to_string(),
+        )),
+        "INVALID_ACCESS" | "NOT_PURCHASED" => Err(AppError::ChapterLocked(
+            "این چپتر در Ridibooks قفل است (نیاز به خرید یا اجاره دارد و هنوز رایگان نیست).".to_string(),
+        )),
+        "NOT_FOUND" => Err(AppError::Other("این کتاب یا چپتر در Ridibooks پیدا نشد.".to_string())),
+        _ => {
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("خطا در دریافت صفحات از Ridibooks.");
+            Err(AppError::Other(msg.to_string()))
+        }
+    }
+}
+
+async fn post_ridibooks_generate_via_cffi(book_id: &str) -> Option<String> {
+    let py_code = r#"
+import sys, site, importlib, json
+try:
+    import curl_cffi
+except ImportError:
+    import subprocess
+    subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", "--break-system-packages", "curl_cffi"], check=True)
+    u = site.getusersitepackages()
+    if u not in sys.path:
+        sys.path.insert(0, u)
+    importlib.invalidate_caches()
+from curl_cffi import requests
+book_id = sys.argv[1]
+try:
+    r = requests.post(
+        "https://ridibooks.com/api/web-viewer/generate",
+        json={"book_id": book_id},
+        headers={
+            "Origin": "https://ridibooks.com",
+            "Referer": f"https://ridibooks.com/books/{book_id}/view",
+            "Accept": "application/json",
+        },
+        impersonate="chrome120",
+        timeout=20,
+    )
+    if r.text:
+        sys.stdout.write(r.text)
+except Exception as e:
+    sys.stderr.write(f"[AmoDL] ridibooks cffi error: {e}\n")
+"#;
+    let out = Command::new("python3")
+        .args(["-c", py_code, book_id])
+        .output()
+        .await
+        .ok()?;
+    if !out.stderr.is_empty() {
+        eprintln!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    if out.status.success() && !out.stdout.is_empty() {
+        return Some(String::from_utf8_lossy(&out.stdout).to_string());
+    }
+    None
+}
+
+async fn post_ridibooks_generate_json(client: &Client, book_id: &str) -> Result<Value, AppError> {
+    let endpoint = "https://ridibooks.com/api/web-viewer/generate";
+    let referer = format!("https://ridibooks.com/books/{book_id}/view");
+    let payload_str = json!({ "book_id": book_id }).to_string();
+    let mut saw_cf_block = false;
+
+    if let Ok(res) = client
+        .post(endpoint)
+        .header("User-Agent", USER_AGENT)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("Origin", "https://ridibooks.com")
+        .header("Referer", &referer)
+        .body(payload_str.clone())
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+    {
+        let body = res.text().await.unwrap_or_default();
+        if let Ok(val) = serde_json::from_str::<Value>(&body) {
+            return Ok(val);
+        }
+        if is_cloudflare_challenge(&body) {
+            saw_cf_block = true;
+        }
+    }
+
+    if let Ok(out) = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "20",
+            "-X",
+            "POST",
+            "-A",
+            USER_AGENT,
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            "Accept: application/json",
+            "-H",
+            "Origin: https://ridibooks.com",
+            "-H",
+            &format!("Referer: {referer}"),
+            "-d",
+            &payload_str,
+            endpoint,
+        ])
+        .output()
+        .await
+    {
+        let body = String::from_utf8_lossy(&out.stdout).to_string();
+        if let Ok(val) = serde_json::from_str::<Value>(&body) {
+            return Ok(val);
+        }
+        if is_cloudflare_challenge(&body) {
+            saw_cf_block = true;
+        }
+    }
+
+    if let Some(cffi_body) = post_ridibooks_generate_via_cffi(book_id).await {
+        if let Ok(val) = serde_json::from_str::<Value>(&cffi_body) {
+            return Ok(val);
+        }
+        if is_cloudflare_challenge(&cffi_body) {
+            saw_cf_block = true;
+        }
+    }
+
+    if saw_cf_block {
+        return Err(AppError::CloudflareBlocked(
+            "دسترسی به Ridibooks توسط Cloudflare مسدود شده است.".to_string(),
+        ));
+    }
+    Err(AppError::Other(
+        "دریافت اطلاعات چپتر از Ridibooks با خطا مواجه شد.".to_string(),
+    ))
+}
+
+async fn extract_ridibooks_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let Some(book_id) = parse_ridibooks_book_id(chapter_url) else {
+        return Err(AppError::Other(
+            "شناسه کتاب در لینک Ridibooks پیدا نشد.".to_string(),
+        ));
+    };
+    let val = post_ridibooks_generate_json(client, &book_id).await?;
+    parse_ridibooks_generate_response(&val)
+}
+
+fn is_kakao_host(host: &str) -> bool {
+    matches!(
+        host.to_lowercase().as_str(),
+        "page.kakao.com" | "www.page.kakao.com" | "m.page.kakao.com"
+    )
+}
+
+fn parse_kakao_path(raw_url: &str) -> Option<(String, Option<String>)> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !is_kakao_host(host) {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("content")) {
+        if let Some(sid) = segs
+            .get(1)
+            .copied()
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let pid = if segs.get(2).is_some_and(|s| s.eq_ignore_ascii_case("viewer")) {
+                segs.get(3)
+                    .copied()
+                    .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            return Some((sid.to_string(), pid));
+        }
+    }
+    if parsed.path().eq_ignore_ascii_case("/home") || parsed.path().eq_ignore_ascii_case("/home/") {
+        if let Some((_, sid)) = parsed.query_pairs().find(|(k, _)| k == "seriesId") {
+            let trimmed = sid.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Some((trimmed.to_string(), None));
+            }
+        }
+    }
+    None
+}
+
+fn parse_kakao_viewer_response(val: &Value) -> Result<Vec<PageItem>, AppError> {
+    let result_code = val.get("result_code").and_then(|v| v.as_i64());
+    let message_key = val
+        .get("message_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if let Some(files) = val
+        .pointer("/viewer_data/imageDownloadData/files")
+        .and_then(|v| v.as_array())
+    {
+        let mut indexed: Vec<(i64, String)> = Vec::new();
+        for f in files {
+            let no = f.get("no").and_then(|v| v.as_i64()).unwrap_or(0);
+            if let Some(u) = f.get("secureUrl").and_then(|v| v.as_str()).map(str::trim) {
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    indexed.push((no, u.to_string()));
+                }
+            }
+        }
+        indexed.sort_by_key(|(no, _)| *no);
+        let deduped = dedup_strings(indexed.into_iter().map(|(_, u)| u).collect());
+        if !deduped.is_empty() {
+            return Ok(deduped.into_iter().map(PageItem::Single).collect());
+        }
+    }
+
+    if let Some(vtype) = val.pointer("/viewer_data/type").and_then(|v| v.as_str()) {
+        if vtype != "ImageViewerData" {
+            return Err(AppError::Other(
+                "این اثر در KakaoPage رمان متنی است و فقط کمیک/وبتون پشتیبانی می‌شود.".to_string(),
+            ));
+        }
+    }
+
+    if result_code == Some(-208)
+        || result_code == Some(-401)
+        || message_key == "api_content_adult_auth_required"
+    {
+        return Err(AppError::ChapterLocked(
+            "این چپتر در KakaoPage قفل است (نیازمند ورود به حساب کاربری / تایید سن ۱۹+ است).".to_string(),
+        ));
+    }
+
+    if result_code == Some(-200) || message_key == "api_content_not_purchased_item" {
+        return Err(AppError::ChapterLocked(
+            "این چپتر در KakaoPage قفل است (نیاز به خرید یا بلیت دارد و هنوز رایگان نیست).".to_string(),
+        ));
+    }
+
+    if result_code == Some(0) {
+        return Ok(vec![]);
+    }
+
+    let msg = val
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("خطا در دریافت صفحات از KakaoPage.");
+    Err(AppError::Other(msg.to_string()))
+}
+
+async fn get_kakao_via_cffi(url: &str, referer: &str) -> Option<String> {
+    let py_code = r#"
+import sys, site, importlib
+try:
+    import curl_cffi
+except ImportError:
+    import subprocess
+    subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", "--break-system-packages", "curl_cffi"], check=True)
+    u = site.getusersitepackages()
+    if u not in sys.path:
+        sys.path.insert(0, u)
+    importlib.invalidate_caches()
+from curl_cffi import requests
+target_url, referer = sys.argv[1], sys.argv[2]
+try:
+    r = requests.get(
+        target_url,
+        headers={
+            "Origin": "https://page.kakao.com",
+            "Referer": referer,
+            "Accept": "application/json",
+        },
+        impersonate="chrome120",
+        timeout=20,
+    )
+    if r.text:
+        sys.stdout.write(r.text)
+except Exception as e:
+    sys.stderr.write(f"[AmoDL] kakaopage cffi error: {e}\n")
+"#;
+    let out = Command::new("python3")
+        .args(["-c", py_code, url, referer])
+        .output()
+        .await
+        .ok()?;
+    if !out.stderr.is_empty() {
+        eprintln!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    if out.status.success() && !out.stdout.is_empty() {
+        return Some(String::from_utf8_lossy(&out.stdout).to_string());
+    }
+    None
+}
+
+async fn fetch_kakao_json_resilient(
+    client: &Client,
+    url: &str,
+    referer: &str,
+) -> Result<Value, AppError> {
+    let mut saw_cf_block = false;
+
+    if let Ok(res) = client
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .header("Origin", "https://page.kakao.com")
+        .header("Referer", referer)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+    {
+        let body = res.text().await.unwrap_or_default();
+        if let Ok(val) = serde_json::from_str::<Value>(&body) {
+            return Ok(val);
+        }
+        if is_cloudflare_challenge(&body) {
+            saw_cf_block = true;
+        }
+    }
+
+    if let Ok(out) = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "20",
+            "-A",
+            USER_AGENT,
+            "-H",
+            "Accept: application/json",
+            "-H",
+            "Origin: https://page.kakao.com",
+            "-H",
+            &format!("Referer: {referer}"),
+            url,
+        ])
+        .output()
+        .await
+    {
+        let body = String::from_utf8_lossy(&out.stdout).to_string();
+        if let Ok(val) = serde_json::from_str::<Value>(&body) {
+            return Ok(val);
+        }
+        if is_cloudflare_challenge(&body) {
+            saw_cf_block = true;
+        }
+    }
+
+    if let Some(cffi_body) = get_kakao_via_cffi(url, referer).await {
+        if let Ok(val) = serde_json::from_str::<Value>(&cffi_body) {
+            return Ok(val);
+        }
+        if is_cloudflare_challenge(&cffi_body) {
+            saw_cf_block = true;
+        }
+    }
+
+    if saw_cf_block {
+        return Err(AppError::CloudflareBlocked(
+            "دسترسی به KakaoPage توسط Cloudflare مسدود شده است.".to_string(),
+        ));
+    }
+    Err(AppError::Other(
+        "دریافت اطلاعات چپتر از KakaoPage با خطا مواجه شد.".to_string(),
+    ))
+}
+
+async fn extract_kakao_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let Some((series_id, maybe_pid)) = parse_kakao_path(chapter_url) else {
+        return Err(AppError::Other(
+            "شناسه اثر در لینک KakaoPage پیدا نشد.".to_string(),
+        ));
+    };
+
+    let product_id = if let Some(pid) = maybe_pid {
+        pid
+    } else {
+        let list_url = format!(
+            "https://bff-page.kakao.com/api/gateway/api/v2/content/product/list?series_id={series_id}&bought_only=false&sort_type=desc&window_size=200"
+        );
+        let list_ref = format!("https://page.kakao.com/content/{series_id}");
+        let list_val = fetch_kakao_json_resilient(client, &list_url, &list_ref).await?;
+
+        let series_item = list_val.pointer("/result/series_item");
+        let cat_uid = series_item
+            .and_then(|s| s.get("category_uid"))
+            .and_then(|v| v.as_i64());
+        let cat_name = series_item
+            .and_then(|s| s.get("category"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let cat_en = series_item
+            .and_then(|s| s.pointer("/translate_property/category/en"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if cat_uid != Some(10) && cat_name != "웹툰" && cat_name != "만화" && cat_en != "Comic" {
+            return Err(AppError::Other(
+                "این اثر در KakaoPage کمیک/وبتون نیست و پشتیبانی نمی‌شود.".to_string(),
+            ));
+        }
+
+        let series_adult = series_item
+            .and_then(|s| s.get("age_grade"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            >= 19;
+
+        let items = list_val
+            .pointer("/result/list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let extract_pid = |item: &Value| -> Option<String> {
+            item.get("product_id").and_then(|v| {
+                v.as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(|s| s.trim().to_string()))
+            })
+        };
+
+        let mut picked: Option<String> = None;
+        if !series_adult {
+            for row in &items {
+                let Some(item) = row.get("item") else { continue };
+                let hidden = item.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_free = item.get("is_free").and_then(|v| v.as_bool()).unwrap_or(false);
+                let age = item.get("age_grade").and_then(|v| v.as_i64()).unwrap_or(0);
+                if !hidden && is_free && age < 19 {
+                    if let Some(pid) = extract_pid(item) {
+                        picked = Some(pid);
+                        break;
+                    }
+                }
+            }
+        }
+        if picked.is_none() {
+            for row in &items {
+                let Some(item) = row.get("item") else { continue };
+                if let Some(pid) = extract_pid(item) {
+                    picked = Some(pid);
+                    break;
+                }
+            }
+        }
+
+        match picked {
+            Some(pid) => pid,
+            None if series_adult => {
+                return Err(AppError::ChapterLocked(
+                    "این چپتر در KakaoPage قفل است (نیازمند ورود به حساب کاربری / تایید سن ۱۹+ است).".to_string(),
+                ));
+            }
+            None => {
+                return Err(AppError::Other(
+                    "چپتری برای این اثر در KakaoPage پیدا نشد.".to_string(),
+                ));
+            }
+        }
+    };
+
+    let viewer_url = format!(
+        "https://bff-page.kakao.com/api/gateway/api/v1/viewer/data?series_id={series_id}&product_id={product_id}"
+    );
+    let viewer_ref = format!("https://page.kakao.com/content/{series_id}/viewer/{product_id}");
+    let val = fetch_kakao_json_resilient(client, &viewer_url, &viewer_ref).await?;
+    parse_kakao_viewer_response(&val)
+}
+
 async fn get_chapter_page_urls(
     client: &Client,
     chapter_url: &str,
@@ -3335,6 +3886,14 @@ async fn get_chapter_page_urls(
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
         .unwrap_or_default();
+
+    if is_kakao_host(&host) {
+        return extract_kakao_pages(client, chapter_url).await;
+    }
+
+    if is_ridibooks_host(&host) {
+        return extract_ridibooks_pages(client, chapter_url).await;
+    }
 
     if host == "reimanga.net" || host.ends_with(".reimanga.net") {
         return extract_reimanga_pages(client, chapter_url).await;
@@ -3743,6 +4302,10 @@ fn effective_image_referer<'a>(url: &str, fallback_referer: &'a str) -> &'a str 
         "https://magustoon.org/"
     } else if url.contains("mghcdn.com") {
         "https://mangahub.io/"
+    } else if url.contains("ridicdn.net") || url.contains("ridibooks.com") {
+        "https://ridibooks.com/"
+    } else if url.contains("kakao.com") || url.contains("kakaocdn.net") || url.contains("kakaoentcdn.com") {
+        "https://page.kakao.com/"
     } else {
         fallback_referer
     }
@@ -6039,6 +6602,335 @@ mod tests {
         assert!(
             matches!(locked_res, Err(AppError::ChapterLocked(_))),
             "expected lunatoons ch 12 locked, got {locked_res:?}"
+        );
+    }
+
+    #[test]
+    fn test_ridibooks_parsing_and_responses() {
+        assert_eq!(
+            parse_ridibooks_book_id("https://ridibooks.com/books/5078005244"),
+            Some("5078005244".to_string())
+        );
+        assert_eq!(
+            parse_ridibooks_book_id("https://ridibooks.com/books/6253000001/view"),
+            Some("6253000001".to_string())
+        );
+        assert_eq!(
+            parse_ridibooks_book_id("https://view.ridibooks.com/books/6253000002"),
+            Some("6253000002".to_string())
+        );
+        assert_eq!(
+            parse_ridibooks_book_id("https://ridibooks.com/v2/Detail?id=6253000003"),
+            Some("6253000003".to_string())
+        );
+        assert_eq!(parse_ridibooks_book_id("https://account.ridibooks.com/books/123"), None);
+
+        let ok_json = json!({
+            "success": true,
+            "data": {
+                "type": "comic",
+                "pages": [
+                    { "filename": "__ridi__0.webp", "src": "https://webview-cache.ridibooks.com/6253000001/webtoon/__ridi__0.webp?sig=1" },
+                    { "filename": "__ridi__1.webp", "src": "https://webview-cache.ridibooks.com/6253000001/webtoon/__ridi__1.webp?sig=2" },
+                    { "filename": "__ridi__1.webp", "src": "https://webview-cache.ridibooks.com/6253000001/webtoon/__ridi__1.webp?sig=2" }
+                ]
+            }
+        });
+        let ok_pages = parse_ridibooks_generate_response(&ok_json).unwrap();
+        assert_eq!(ok_pages.len(), 2);
+
+        let adult_json = json!({
+            "success": false,
+            "message": "로그인이 필요합니다.",
+            "error": { "code": "NOT_AUTHORIZED" }
+        });
+        assert!(matches!(
+            parse_ridibooks_generate_response(&adult_json),
+            Err(AppError::ChapterLocked(_))
+        ));
+
+        let paid_json = json!({
+            "success": false,
+            "message": "잘못된 접근입니다.",
+            "error": { "code": "INVALID_ACCESS" }
+        });
+        assert!(matches!(
+            parse_ridibooks_generate_response(&paid_json),
+            Err(AppError::ChapterLocked(_))
+        ));
+
+        let epub_json = json!({
+            "success": true,
+            "data": { "spines": ["https://webview-cache-epub.ridibooks.com/5034000158/epub/chapter1.json"] }
+        });
+        assert!(matches!(
+            parse_ridibooks_generate_response(&epub_json),
+            Err(AppError::Other(_))
+        ));
+
+        let missing_json = json!({
+            "success": false,
+            "message": "존재하지 않는 책입니다.",
+            "error": { "code": "NOT_FOUND" }
+        });
+        assert!(matches!(
+            parse_ridibooks_generate_response(&missing_json),
+            Err(AppError::Other(_))
+        ));
+
+        assert_eq!(
+            effective_image_referer("https://webview-cache.ridibooks.com/6253000001/webtoon/__ridi__0.webp", "https://example.com/"),
+            "https://ridibooks.com/"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_ridibooks_extract_live() {
+        let client = Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let free_pages = get_chapter_page_urls(
+            &client,
+            "https://ridibooks.com/books/6253000001/view",
+            tmp.path(),
+        )
+        .await
+        .expect("free ridibooks chapter 6253000001 should resolve");
+        assert!(free_pages.len() >= 50, "expected >= 50 pages, got {}", free_pages.len());
+        let PageItem::Single(first_img) = &free_pages[0] else {
+            panic!("expected Single image URL");
+        };
+        let img_bytes = fetch_image_bytes(&client, first_img, "https://ridibooks.com/")
+            .await
+            .expect("ridibooks webp page image should download");
+        assert!(img_bytes.len() > 1000 && detect_image_ext(&img_bytes) == Some(".webp"));
+
+        let progress = Arc::new(TelegramProgress::new(
+            String::new(),
+            String::new(),
+            "",
+            "오월의 정원에서".to_string(),
+            "Chapter 1".to_string(),
+            "cbz",
+            0,
+            "fa",
+        ));
+        let img_dir = tmp.path().join("imgs");
+        fs::create_dir_all(&img_dir).unwrap();
+        let downloaded = download_all_images(
+            free_pages.clone(),
+            "https://ridibooks.com/books/6253000001/view",
+            &img_dir,
+            progress,
+            &client,
+            None,
+        )
+        .await;
+        assert_eq!(downloaded.len(), free_pages.len(), "expected all ridibooks pages to download");
+        let cbz_path = tmp.path().join("ridibooks_ch1.cbz");
+        let cbz_size = create_archive(&downloaded, &cbz_path).expect("cbz archive should build");
+        assert!(cbz_size > 1_000_000, "expected valid cbz > 1MB, got {cbz_size}");
+        println!(
+            "[live] ridibooks free 6253000001: {}/{} pages downloaded, cbz={} bytes",
+            downloaded.len(),
+            free_pages.len(),
+            cbz_size
+        );
+
+        let adult_res = get_chapter_page_urls(
+            &client,
+            "https://ridibooks.com/books/5078005244",
+            tmp.path(),
+        )
+        .await;
+        assert!(
+            matches!(adult_res, Err(AppError::ChapterLocked(_))),
+            "expected 19+ 5078005244 ChapterLocked, got {adult_res:?}"
+        );
+
+        let paid_res = get_chapter_page_urls(
+            &client,
+            "https://ridibooks.com/books/6253000007/view",
+            tmp.path(),
+        )
+        .await;
+        assert!(
+            matches!(paid_res, Err(AppError::ChapterLocked(_))),
+            "expected paid 6253000007 ChapterLocked, got {paid_res:?}"
+        );
+    }
+
+    #[test]
+    fn test_kakao_parsing_and_responses() {
+        assert_eq!(
+            parse_kakao_path("https://page.kakao.com/content/70655847"),
+            Some(("70655847".to_string(), None))
+        );
+        assert_eq!(
+            parse_kakao_path("https://page.kakao.com/content/70655436/viewer/70720985"),
+            Some(("70655436".to_string(), Some("70720985".to_string())))
+        );
+        assert_eq!(
+            parse_kakao_path("https://m.page.kakao.com/content/70655436"),
+            Some(("70655436".to_string(), None))
+        );
+        assert_eq!(
+            parse_kakao_path("https://page.kakao.com/home?seriesId=70655436"),
+            Some(("70655436".to_string(), None))
+        );
+        assert_eq!(parse_kakao_path("https://accounts.kakao.com/content/123"), None);
+
+        let ok_json = json!({
+            "result_code": 0,
+            "viewer_data": {
+                "type": "ImageViewerData",
+                "imageDownloadData": {
+                    "files": [
+                        { "no": 2, "secureUrl": "https://page-edge.kakao.com/sdownload/resource?k=2" },
+                        { "no": 1, "secureUrl": "https://page-edge.kakao.com/sdownload/resource?k=1" },
+                        { "no": 3, "secureUrl": "https://page-edge.kakao.com/sdownload/resource?k=2" }
+                    ]
+                }
+            }
+        });
+        let ok_pages = parse_kakao_viewer_response(&ok_json).unwrap();
+        assert_eq!(ok_pages.len(), 2);
+        assert!(matches!(&ok_pages[0], PageItem::Single(u) if u.ends_with("k=1")));
+        assert!(matches!(&ok_pages[1], PageItem::Single(u) if u.ends_with("k=2")));
+
+        let adult_json = json!({
+            "result_code": -208,
+            "message": "성인 인증 후 이용할 수 있습니다.",
+            "message_key": "api_content_adult_auth_required"
+        });
+        assert!(matches!(
+            parse_kakao_viewer_response(&adult_json),
+            Err(AppError::ChapterLocked(_))
+        ));
+
+        let paid_json = json!({
+            "result_code": -200,
+            "message": "구매하지 않은 상품입니다.",
+            "message_key": "api_content_not_purchased_item"
+        });
+        assert!(matches!(
+            parse_kakao_viewer_response(&paid_json),
+            Err(AppError::ChapterLocked(_))
+        ));
+
+        let novel_json = json!({
+            "result_code": 0,
+            "viewer_data": { "type": "TextViewerData" }
+        });
+        assert!(matches!(
+            parse_kakao_viewer_response(&novel_json),
+            Err(AppError::Other(_))
+        ));
+
+        let missing_json = json!({
+            "result_code": -999,
+            "message": "존재하지 않는 콘텐츠입니다."
+        });
+        assert!(matches!(
+            parse_kakao_viewer_response(&missing_json),
+            Err(AppError::Other(_))
+        ));
+
+        assert_eq!(
+            effective_image_referer(
+                "https://page-edge.kakao.com/sdownload/resource?kid=1",
+                "https://example.com/"
+            ),
+            "https://page.kakao.com/"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_kakao_extract_live() {
+        let client = Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let free_pages = get_chapter_page_urls(
+            &client,
+            "https://page.kakao.com/content/70655436/viewer/70720985",
+            tmp.path(),
+        )
+        .await
+        .expect("free kakaopage episode 70655436/70720985 should resolve");
+        assert!(free_pages.len() >= 100, "expected >= 100 pages, got {}", free_pages.len());
+        let PageItem::Single(first_img) = &free_pages[0] else {
+            panic!("expected Single image URL");
+        };
+        let img_bytes = fetch_image_bytes(&client, first_img, "https://page.kakao.com/")
+            .await
+            .expect("kakaopage page image should download");
+        assert!(img_bytes.len() > 1000 && detect_image_ext(&img_bytes).is_some());
+
+        let progress = Arc::new(TelegramProgress::new(
+            String::new(),
+            String::new(),
+            "",
+            "러브 커미션.txt".to_string(),
+            "Chapter 1".to_string(),
+            "cbz",
+            0,
+            "fa",
+        ));
+        let img_dir = tmp.path().join("imgs");
+        fs::create_dir_all(&img_dir).unwrap();
+        let downloaded = download_all_images(
+            free_pages.clone(),
+            "https://page.kakao.com/content/70655436/viewer/70720985",
+            &img_dir,
+            progress,
+            &client,
+            None,
+        )
+        .await;
+        assert_eq!(downloaded.len(), free_pages.len(), "expected all kakaopage pages to download");
+        let cbz_path = tmp.path().join("kakaopage_ch1.cbz");
+        let cbz_size = create_archive(&downloaded, &cbz_path).expect("cbz archive should build");
+        assert!(cbz_size > 1_000_000, "expected valid cbz > 1MB, got {cbz_size}");
+        println!(
+            "[live] kakaopage free 70655436/70720985: {}/{} pages downloaded, cbz={} bytes",
+            downloaded.len(),
+            free_pages.len(),
+            cbz_size
+        );
+
+        let adult_series_res = get_chapter_page_urls(
+            &client,
+            "https://page.kakao.com/content/70655847",
+            tmp.path(),
+        )
+        .await;
+        assert!(
+            matches!(adult_series_res, Err(AppError::ChapterLocked(_))),
+            "expected 19+ series 70655847 ChapterLocked, got {adult_series_res:?}"
+        );
+
+        let adult_ep_res = get_chapter_page_urls(
+            &client,
+            "https://page.kakao.com/content/70655847/viewer/70706995",
+            tmp.path(),
+        )
+        .await;
+        assert!(
+            matches!(adult_ep_res, Err(AppError::ChapterLocked(_))),
+            "expected 19+ episode 70655847/70706995 ChapterLocked, got {adult_ep_res:?}"
+        );
+
+        let paid_res = get_chapter_page_urls(
+            &client,
+            "https://page.kakao.com/content/70655436/viewer/70720991",
+            tmp.path(),
+        )
+        .await;
+        assert!(
+            matches!(paid_res, Err(AppError::ChapterLocked(_))),
+            "expected paid 70655436/70720991 ChapterLocked, got {paid_res:?}"
         );
     }
 }

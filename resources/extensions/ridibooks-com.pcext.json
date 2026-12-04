@@ -1,0 +1,17 @@
+{
+  "id": "ridibooks.com",
+  "name": "리디 Ridibooks",
+  "lang": "ko",
+  "version": "1.0.0",
+  "baseUrl": "https://ridibooks.com",
+  "kind": "ridibooks",
+  "nsfw": false,
+  "config": {
+    "note": "Ridibooks webtoons & comics. Metadata/episodes via book-api.ridibooks.com & api.ridibooks.com; comic/webtoon pages via POST /api/web-viewer/generate -> signed webview-cache.ridibooks.com URLs."
+  },
+  "popular": { "url": "", "item_selector": "", "title_selector": "", "url_selector": "" },
+  "search":  { "url": "", "item_selector": "", "title_selector": "", "url_selector": "" },
+  "details": { "url": "", "title_selector": "" },
+  "chapters":{ "url": "", "item_selector": "", "name_selector": "", "url_selector": "" },
+  "pages":   { "url": "", "image_selector": "" }
+}

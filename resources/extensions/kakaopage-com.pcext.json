@@ -1,0 +1,17 @@
+{
+  "id": "page.kakao.com",
+  "name": "카카오페이지 KakaoPage",
+  "lang": "ko",
+  "version": "1.0.0",
+  "baseUrl": "https://page.kakao.com",
+  "kind": "kakaopage",
+  "nsfw": false,
+  "config": {
+    "note": "KakaoPage webtoons & comics. Product list via bff-page.kakao.com/api/gateway/api/v2/content/product/list; comic/webtoon pages via v1/viewer/data -> signed page-edge.kakao.com URLs."
+  },
+  "popular": { "url": "", "item_selector": "", "title_selector": "", "url_selector": "" },
+  "search":  { "url": "", "item_selector": "", "title_selector": "", "url_selector": "" },
+  "details": { "url": "", "title_selector": "" },
+  "chapters":{ "url": "", "item_selector": "", "name_selector": "", "url_selector": "" },
+  "pages":   { "url": "", "image_selector": "" }
+}
