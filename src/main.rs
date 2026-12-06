@@ -3659,7 +3659,7 @@ fn parse_kakao_viewer_response(val: &Value) -> Result<Vec<PageItem>, AppError> {
     Err(AppError::Other(msg.to_string()))
 }
 
-async fn get_kakao_via_cffi(url: &str, referer: &str) -> Option<String> {
+async fn get_json_via_cffi(url: &str, origin: &str, referer: &str) -> Option<String> {
     let py_code = r#"
 import sys, site, importlib
 try:
@@ -3672,12 +3672,12 @@ except ImportError:
         sys.path.insert(0, u)
     importlib.invalidate_caches()
 from curl_cffi import requests
-target_url, referer = sys.argv[1], sys.argv[2]
+target_url, origin, referer = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
     r = requests.get(
         target_url,
         headers={
-            "Origin": "https://page.kakao.com",
+            "Origin": origin,
             "Referer": referer,
             "Accept": "application/json",
         },
@@ -3687,10 +3687,10 @@ try:
     if r.text:
         sys.stdout.write(r.text)
 except Exception as e:
-    sys.stderr.write(f"[AmoDL] kakaopage cffi error: {e}\n")
+    sys.stderr.write(f"[AmoDL] json cffi error: {e}\n")
 "#;
     let out = Command::new("python3")
-        .args(["-c", py_code, url, referer])
+        .args(["-c", py_code, url, origin, referer])
         .output()
         .await
         .ok()?;
@@ -3703,10 +3703,12 @@ except Exception as e:
     None
 }
 
-async fn fetch_kakao_json_resilient(
+async fn fetch_json_get_resilient(
     client: &Client,
     url: &str,
+    origin: &str,
     referer: &str,
+    site_name: &str,
 ) -> Result<Value, AppError> {
     let mut saw_cf_block = false;
 
@@ -3714,7 +3716,7 @@ async fn fetch_kakao_json_resilient(
         .get(url)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/json")
-        .header("Origin", "https://page.kakao.com")
+        .header("Origin", origin)
         .header("Referer", referer)
         .timeout(Duration::from_secs(15))
         .send()
@@ -3739,7 +3741,7 @@ async fn fetch_kakao_json_resilient(
             "-H",
             "Accept: application/json",
             "-H",
-            "Origin: https://page.kakao.com",
+            &format!("Origin: {origin}"),
             "-H",
             &format!("Referer: {referer}"),
             url,
@@ -3756,7 +3758,7 @@ async fn fetch_kakao_json_resilient(
         }
     }
 
-    if let Some(cffi_body) = get_kakao_via_cffi(url, referer).await {
+    if let Some(cffi_body) = get_json_via_cffi(url, origin, referer).await {
         if let Ok(val) = serde_json::from_str::<Value>(&cffi_body) {
             return Ok(val);
         }
@@ -3766,13 +3768,21 @@ async fn fetch_kakao_json_resilient(
     }
 
     if saw_cf_block {
-        return Err(AppError::CloudflareBlocked(
-            "دسترسی به KakaoPage توسط Cloudflare مسدود شده است.".to_string(),
-        ));
+        return Err(AppError::CloudflareBlocked(format!(
+            "دسترسی به {site_name} توسط Cloudflare مسدود شده است."
+        )));
     }
-    Err(AppError::Other(
-        "دریافت اطلاعات چپتر از KakaoPage با خطا مواجه شد.".to_string(),
-    ))
+    Err(AppError::Other(format!(
+        "دریافت اطلاعات چپتر از {site_name} با خطا مواجه شد."
+    )))
+}
+
+async fn fetch_kakao_json_resilient(
+    client: &Client,
+    url: &str,
+    referer: &str,
+) -> Result<Value, AppError> {
+    fetch_json_get_resilient(client, url, "https://page.kakao.com", referer, "KakaoPage").await
 }
 
 async fn extract_kakao_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
@@ -3877,6 +3887,130 @@ async fn extract_kakao_pages(client: &Client, chapter_url: &str) -> Result<Vec<P
     parse_kakao_viewer_response(&val)
 }
 
+fn is_ninkocomics_host(host: &str) -> bool {
+    matches!(host.to_lowercase().as_str(), "ninkocomics.com" | "www.ninkocomics.com")
+}
+
+fn parse_ninkocomics_pages_url_from_html(html: &str) -> Result<String, AppError> {
+    if html.contains("data-unlock-box") || html.contains("Sign in to unlock this chapter with coins") {
+        return Err(AppError::ChapterLocked(
+            "این چپتر در Ninko Comics قفل است (نیاز به کوین / دسترسی زودهنگام دارد).".to_string(),
+        ));
+    }
+    if html.contains(r#"data-kind="novel""#) || html.contains("data-kind='novel'") {
+        return Err(AppError::Other(
+            "این اثر در Ninko Comics رمان متنی است و فقط کمیک پشتیبانی می‌شود.".to_string(),
+        ));
+    }
+
+    let pages_url_re = Regex::new(r#"data-pages-url=["']([^"']+)["']"#).unwrap();
+    if let Some(cap) = pages_url_re.captures(html) {
+        let raw = cap[1].trim();
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            return Ok(raw.to_string());
+        }
+        return Ok(format!("https://ninkocomics.com{}", if raw.starts_with('/') { "" } else { "/" }) + raw);
+    }
+
+    let ch_id_re = Regex::new(r#"data-chapter-id=["'](\d+)["']"#).unwrap();
+    if let Some(cap) = ch_id_re.captures(html) {
+        return Ok(format!("https://ninkocomics.com/reader/chapter/{}/pages/", &cap[1]));
+    }
+
+    Err(AppError::Other(
+        "آدرس صفحات چپتر در Ninko Comics پیدا نشد.".to_string(),
+    ))
+}
+
+fn parse_ninkocomics_pages_json(val: &Value) -> Result<Vec<PageItem>, AppError> {
+    if val
+        .get("error")
+        .and_then(|v| v.as_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("locked"))
+    {
+        return Err(AppError::ChapterLocked(
+            "این چپتر در Ninko Comics قفل است (نیاز به کوین / دسترسی زودهنگام دارد).".to_string(),
+        ));
+    }
+
+    let mut urls = Vec::new();
+    if let Some(pages) = val.get("pages").and_then(|v| v.as_array()) {
+        for p in pages {
+            let Some(raw) = p.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            let full = if raw.starts_with("http://") || raw.starts_with("https://") {
+                raw.to_string()
+            } else {
+                format!("https://ninkocomics.com{}{raw}", if raw.starts_with('/') { "" } else { "/" })
+            };
+            urls.push(full);
+        }
+    }
+
+    let deduped = dedup_strings(urls);
+    if deduped.is_empty() {
+        return Err(AppError::Other(
+            "هیچ صفحه‌ای در خروجی Ninko Comics پیدا نشد.".to_string(),
+        ));
+    }
+    Ok(deduped.into_iter().map(PageItem::Single).collect())
+}
+
+async fn extract_ninkocomics_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let mut target_url = chapter_url.trim().to_string();
+    let html = fetch_html_resilient(client, &mut target_url, "https://ninkocomics.com/").await?;
+
+    if target_url.contains("/comic/") && !target_url.contains("/chapter/") {
+        let li_re = Regex::new(r#"(?s)<li\b[^>]*>(.*?)</li>"#).unwrap();
+        let href_re = Regex::new(r#"href=["'](/chapter/[^"']+)["']"#).unwrap();
+        let mut free_href: Option<String> = None;
+        let mut any_href: Option<String> = None;
+        for cap in li_re.captures_iter(&html) {
+            let li = &cap[1];
+            let Some(h) = href_re.captures(li).map(|c| c[1].to_string()) else {
+                continue;
+            };
+            if any_href.is_none() {
+                any_href = Some(h.clone());
+            }
+            if !li.contains("data-unlock=") && !li.contains("text-paid-ink") {
+                free_href = Some(h);
+                break;
+            }
+        }
+        let chosen = free_href.or(any_href).ok_or_else(|| {
+            AppError::Other("چپتری در صفحه سری Ninko Comics پیدا نشد.".to_string())
+        })?;
+        target_url = format!("https://ninkocomics.com{chosen}");
+        let ch_html = fetch_html_resilient(client, &mut target_url, chapter_url).await?;
+        let pages_url = parse_ninkocomics_pages_url_from_html(&ch_html)?;
+        let val = fetch_json_get_resilient(
+            client,
+            &pages_url,
+            "https://ninkocomics.com",
+            &target_url,
+            "Ninko Comics",
+        )
+        .await?;
+        return parse_ninkocomics_pages_json(&val);
+    }
+
+    let pages_url = parse_ninkocomics_pages_url_from_html(&html)?;
+    let val = fetch_json_get_resilient(
+        client,
+        &pages_url,
+        "https://ninkocomics.com",
+        &target_url,
+        "Ninko Comics",
+    )
+    .await?;
+    parse_ninkocomics_pages_json(&val)
+}
+
 async fn get_chapter_page_urls(
     client: &Client,
     chapter_url: &str,
@@ -3886,6 +4020,10 @@ async fn get_chapter_page_urls(
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
         .unwrap_or_default();
+
+    if is_ninkocomics_host(&host) {
+        return extract_ninkocomics_pages(client, chapter_url).await;
+    }
 
     if is_kakao_host(&host) {
         return extract_kakao_pages(client, chapter_url).await;
@@ -4306,6 +4444,12 @@ fn effective_image_referer<'a>(url: &str, fallback_referer: &'a str) -> &'a str 
         "https://ridibooks.com/"
     } else if url.contains("kakao.com") || url.contains("kakaocdn.net") || url.contains("kakaoentcdn.com") {
         "https://page.kakao.com/"
+    } else if url.contains("ninkocomics.com") {
+        if fallback_referer.contains("ninkocomics.com/chapter/") {
+            fallback_referer
+        } else {
+            "https://ninkocomics.com/chapter/"
+        }
     } else {
         fallback_referer
     }
@@ -4335,19 +4479,28 @@ async fn fetch_image_bytes_with_proxy(
         } else {
             effective_referer
         };
+        let is_same_origin = Url::parse(&current_url)
+            .ok()
+            .zip(Url::parse(ref_to_send).ok())
+            .is_some_and(|(u, r)| u.host_str() == r.host_str() && u.scheme() == r.scheme());
+        let is_ninko_img = current_url.contains("ninkocomics.com");
         let mut req = client
             .get(&current_url)
             .header("User-Agent", USER_AGENT)
             .header(
                 "Accept",
-                "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                if is_ninko_img {
+                    "*/*"
+                } else {
+                    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+                },
             )
             .header("sec-ch-ua", r#""Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133""#)
             .header("sec-ch-ua-mobile", "?0")
             .header("sec-ch-ua-platform", r#""Windows""#)
-            .header("sec-fetch-dest", "image")
-            .header("sec-fetch-mode", "no-cors")
-            .header("sec-fetch-site", "cross-site")
+            .header("sec-fetch-dest", if is_ninko_img { "empty" } else { "image" })
+            .header("sec-fetch-mode", if is_ninko_img { "cors" } else { "no-cors" })
+            .header("sec-fetch-site", if is_same_origin { "same-origin" } else { "cross-site" })
             .timeout(req_timeout);
         if !ref_to_send.is_empty() {
             req = req.header("Referer", ref_to_send);
@@ -4516,11 +4669,13 @@ async def main():
                     eff_ref = "https://hivetoons.org/"
                 elif "luacomic.org" in url:
                     eff_ref = "https://luacomic.org/"
+                same_origin = bool(eff_ref and url.split("/")[2].lower() == eff_ref.split("/")[2].lower())
+                is_ninko = "ninkocomics.com" in url
                 headers = {
-                    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                    "Sec-Fetch-Dest": "image",
-                    "Sec-Fetch-Mode": "no-cors",
-                    "Sec-Fetch-Site": "cross-site",
+                    "Accept": "*/*" if is_ninko else "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                    "Sec-Fetch-Dest": "empty" if is_ninko else "image",
+                    "Sec-Fetch-Mode": "cors" if is_ninko else "no-cors",
+                    "Sec-Fetch-Site": "same-origin" if same_origin else "cross-site",
                 }
                 if eff_ref:
                     headers["Referer"] = eff_ref
@@ -6931,6 +7086,110 @@ mod tests {
         assert!(
             matches!(paid_res, Err(AppError::ChapterLocked(_))),
             "expected paid 70655436/70720991 ChapterLocked, got {paid_res:?}"
+        );
+    }
+
+    #[test]
+    fn test_ninkocomics_parsing_and_responses() {
+        assert!(is_ninkocomics_host("ninkocomics.com"));
+        assert!(is_ninkocomics_host("www.ninkocomics.com"));
+        assert!(!is_ninkocomics_host("evil-ninkocomics.com"));
+
+        let ok_html = r#"<div data-reader data-kind="comic" data-chapter-id="4450"><div data-pages data-pages-url="/reader/chapter/4450/pages/"></div></div>"#;
+        assert_eq!(
+            parse_ninkocomics_pages_url_from_html(ok_html).unwrap(),
+            "https://ninkocomics.com/reader/chapter/4450/pages/"
+        );
+
+        let locked_html = r#"<div data-reader data-kind="comic" data-chapter-id="4624"><div data-unlock-box><p>Sign in to unlock this chapter with coins.</p></div></div>"#;
+        assert!(matches!(
+            parse_ninkocomics_pages_url_from_html(locked_html),
+            Err(AppError::ChapterLocked(_))
+        ));
+
+        let ok_json = json!({
+            "pages": [
+                { "id": 1, "url": "/reader/page/tok1/" },
+                { "id": 2, "url": "/reader/page/tok2/" },
+                { "id": 3, "url": "/reader/page/tok2/" }
+            ],
+            "ttl": 1800
+        });
+        let pages = parse_ninkocomics_pages_json(&ok_json).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(matches!(&pages[0], PageItem::Single(u) if u == "https://ninkocomics.com/reader/page/tok1/"));
+
+        let locked_json = json!({ "error": "locked" });
+        assert!(matches!(
+            parse_ninkocomics_pages_json(&locked_json),
+            Err(AppError::ChapterLocked(_))
+        ));
+
+        assert_eq!(
+            effective_image_referer("https://ninkocomics.com/reader/page/tok1/", "https://example.com/"),
+            "https://ninkocomics.com/chapter/"
+        );
+        assert_eq!(
+            effective_image_referer(
+                "https://ninkocomics.com/reader/page/tok1/",
+                "https://ninkocomics.com/chapter/slug-chapter-22/"
+            ),
+            "https://ninkocomics.com/chapter/slug-chapter-22/"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_ninkocomics_extract_live() {
+        let client = Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let ch22_url = "https://ninkocomics.com/chapter/i-retired-to-the-countryside-and-national-level-big-shots-wont-leave-me-alone-chapter-22/";
+        let ch23_url = "https://ninkocomics.com/chapter/i-retired-to-the-countryside-and-national-level-big-shots-wont-leave-me-alone-chapter-23/";
+
+        let pages = get_chapter_page_urls(&client, ch22_url, tmp.path())
+            .await
+            .expect("ninkocomics chapter 22 should resolve");
+        assert_eq!(pages.len(), 21, "expected 21 pages for chapter 22, got {}", pages.len());
+
+        let progress = Arc::new(TelegramProgress::new(
+            String::new(),
+            String::new(),
+            "",
+            "I Retired to the Countryside".to_string(),
+            "Chapter 22".to_string(),
+            "cbz",
+            0,
+            "fa",
+        ));
+        let img_dir = tmp.path().join("imgs");
+        fs::create_dir_all(&img_dir).unwrap();
+        let downloaded = download_all_images(
+            pages.clone(),
+            ch22_url,
+            &img_dir,
+            progress,
+            &client,
+            None,
+        )
+        .await;
+        assert_eq!(downloaded.len(), pages.len(), "expected all 21 pages to download");
+        let first_bytes = fs::read(&downloaded[0]).expect("downloaded first page should be readable");
+        assert!(first_bytes.len() > 1000 && detect_image_ext(&first_bytes) == Some(".webp"));
+
+        let cbz_path = tmp.path().join("ninkocomics_ch22.cbz");
+        let cbz_size = create_archive(&downloaded, &cbz_path).expect("cbz archive should build");
+        assert!(cbz_size > 1_000_000, "expected valid cbz > 1MB, got {cbz_size}");
+        println!(
+            "[live] ninkocomics ch22: {}/{} pages downloaded, cbz={} bytes",
+            downloaded.len(),
+            pages.len(),
+            cbz_size
+        );
+
+        let locked_res = get_chapter_page_urls(&client, ch23_url, tmp.path()).await;
+        assert!(
+            matches!(locked_res, Err(AppError::ChapterLocked(_))),
+            "expected chapter 23 ChapterLocked, got {locked_res:?}"
         );
     }
 }

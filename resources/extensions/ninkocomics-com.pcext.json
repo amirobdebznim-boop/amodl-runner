@@ -1,0 +1,17 @@
+{
+  "id": "ninkocomics.com",
+  "name": "Ninko Comics",
+  "lang": "en",
+  "version": "1.0.0",
+  "baseUrl": "https://ninkocomics.com",
+  "kind": "ninkocomics",
+  "nsfw": false,
+  "config": {
+    "note": "Ninko Comics (Rinko CMS). Series HTML exposes data-chapter-list; chapter HTML exposes data-pages-url -> /reader/chapter/<id>/pages/ returning signed /reader/page/<token>/ WebP URLs."
+  },
+  "popular": { "url": "", "item_selector": "", "title_selector": "", "url_selector": "" },
+  "search":  { "url": "", "item_selector": "", "title_selector": "", "url_selector": "" },
+  "details": { "url": "", "title_selector": "" },
+  "chapters":{ "url": "", "item_selector": "", "name_selector": "", "url_selector": "" },
+  "pages":   { "url": "", "image_selector": "" }
+}
