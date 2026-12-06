@@ -104,6 +104,7 @@ jobs:
       - name: Run downloader
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          GOFILE_API_TOKEN: ${{ secrets.GOFILE_API_TOKEN }}
           DOWNLOAD_CHAT_ID: ${{ inputs.chat_id }}
           DOWNLOAD_CHAPTER_URL: ${{ inputs.chapter_url }}
           DOWNLOAD_TITLE: ${{ inputs.manga_title }}

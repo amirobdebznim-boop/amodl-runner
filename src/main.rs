@@ -191,6 +191,9 @@ struct Args {
     #[arg(long, env = "TELEGRAM_BOT_TOKEN", default_value = "")]
     bot_token: String,
 
+    #[arg(long, env = "GOFILE_API_TOKEN", default_value = "")]
+    gofile_token: String,
+
     #[arg(long, default_value = "")]
     callback_url: String,
 
@@ -4991,32 +4994,184 @@ fn create_archive(image_files: &[PathBuf], output_path: &Path) -> std::io::Resul
 // 5. Temporary Upload & Single-Message Telegram Delivery
 // ─────────────────────────────────────────────────────────────────────────────
 
-async fn upload_to_litterbox(client: &Client, file_path: &Path, expiry: &str) -> Option<String> {
-    let mut options = vec![expiry];
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TempProvider {
+    Gofile,
+    Litterbox(&'static str),
+    Tmpfiles,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TempUploadResult {
+    url: String,
+    provider: TempProvider,
+}
+
+/// Ensures temporary uploads always carry a `.zip` filename even when Telegram uses `.cbz`.
+fn temp_upload_filename(archive_path: &Path) -> String {
+    let base = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or("archive.zip");
+    let stem = Path::new(base)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("archive");
+    format!("{stem}.zip")
+}
+
+fn parse_valid_http_url(raw: &str, allowed_hosts: &[&str]) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !allowed_hosts.iter().any(|allowed| host_matches(&host, allowed)) {
+        return None;
+    }
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn normalize_tmpfiles_dl_url(raw: &str) -> Option<String> {
+    let mut parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host_matches(&host, "tmpfiles.org") {
+        return None;
+    }
+    let path = parsed.path().to_string();
+    if path.is_empty() || path == "/" {
+        return None;
+    }
+    let _ = parsed.set_scheme("https");
+    if !path.starts_with("/dl/") {
+        let suffix = path.trim_start_matches('/');
+        parsed.set_path(&format!("/dl/{suffix}"));
+    }
+    Some(parsed.to_string())
+}
+
+fn parse_gofile_upload_response(v: &Value) -> Option<String> {
+    if v.get("status").and_then(|s| s.as_str()) != Some("ok") {
+        return None;
+    }
+    let candidate = v
+        .pointer("/data/downloadPage")
+        .and_then(|u| u.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            v.pointer("/data/parentFolderCode")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.trim().is_empty())
+                .map(|c| format!("https://gofile.io/d/{}", c.trim()))
+        })?;
+    parse_valid_http_url(&candidate, &["gofile.io"])
+}
+
+async fn build_file_part(
+    file_path: &Path,
+    upload_name: &str,
+    mime: &str,
+) -> Option<multipart::Part> {
+    let file = tokio::fs::File::open(file_path).await.ok()?;
+    let len = file.metadata().await.ok().map(|m| m.len()).unwrap_or(0);
+    let stream = tokio_util::codec::FramedRead::with_capacity(
+        file,
+        tokio_util::codec::BytesCodec::new(),
+        256 * 1024,
+    );
+    let body = reqwest::Body::wrap_stream(stream);
+    multipart::Part::stream_with_length(body, len)
+        .file_name(upload_name.to_string())
+        .mime_str(mime)
+        .ok()
+}
+
+async fn upload_to_gofile(
+    client: &Client,
+    file_path: &Path,
+    upload_name: &str,
+    token: &str,
+    timeout_secs: u64,
+) -> Option<TempUploadResult> {
+    let clean_token = token.trim();
+    for attempt in 0..2 {
+        let part = build_file_part(file_path, upload_name, "application/zip").await?;
+        let form = multipart::Form::new().part("file", part);
+        let mut req = client
+            .post("https://upload.gofile.io/uploadfile")
+            .multipart(form)
+            .timeout(Duration::from_secs(timeout_secs));
+        if !clean_token.is_empty() {
+            req = req.bearer_auth(clean_token);
+        }
+
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        if let Some(url) = parse_gofile_upload_response(&v) {
+                            return Some(TempUploadResult {
+                                url,
+                                provider: TempProvider::Gofile,
+                            });
+                        }
+                    }
+                    eprintln!(
+                        "Gofile invalid payload: {}",
+                        &text[..text.len().min(160)]
+                    );
+                    return None;
+                }
+                eprintln!(
+                    "Gofile non-200 (attempt {}): {status} {}",
+                    attempt + 1,
+                    &text[..text.len().min(120)]
+                );
+                if status.as_u16() != 429 && !status.is_server_error() {
+                    return None;
+                }
+            }
+            Err(e) => eprintln!("Gofile upload error (attempt {}): {e}", attempt + 1),
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    }
+    None
+}
+
+async fn upload_to_litterbox(
+    client: &Client,
+    file_path: &Path,
+    upload_name: &str,
+    expiry: &str,
+    timeout_secs: u64,
+) -> Option<TempUploadResult> {
+    let mut options: Vec<&'static str> = match expiry {
+        "1h" => vec!["1h"],
+        "12h" => vec!["12h"],
+        "24h" => vec!["24h"],
+        "72h" => vec!["72h"],
+        _ => vec!["12h"],
+    };
     for e in ["12h", "24h", "1h", "72h"] {
-        if e != expiry {
+        if !options.contains(&e) {
             options.push(e);
         }
     }
-    let file_name = file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("archive.zip")
-        .to_string();
 
     for exp in options {
-        let Ok(file) = tokio::fs::File::open(file_path).await else {
-            return None;
-        };
-        let len = file.metadata().await.ok().map(|m| m.len()).unwrap_or(0);
-        let stream = tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new());
-        let body = reqwest::Body::wrap_stream(stream);
-        let Ok(part) = multipart::Part::stream_with_length(body, len)
-            .file_name(file_name.clone())
-            .mime_str("application/octet-stream")
-        else {
-            continue;
-        };
+        let part = build_file_part(file_path, upload_name, "application/zip").await?;
 
         let form = multipart::Form::new()
             .text("reqtype", "fileupload")
@@ -5026,15 +5181,22 @@ async fn upload_to_litterbox(client: &Client, file_path: &Path, expiry: &str) ->
         match client
             .post("https://litterbox.catbox.moe/resources/internals/api.php")
             .multipart(form)
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(timeout_secs))
             .send()
             .await
         {
             Ok(resp) => {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
-                if status.is_success() && text.trim().starts_with("http") {
-                    return Some(text.trim().to_string());
+                if status.is_success() {
+                    if let Some(url) =
+                        parse_valid_http_url(&text, &["litterbox.catbox.moe", "catbox.moe"])
+                    {
+                        return Some(TempUploadResult {
+                            url,
+                            provider: TempProvider::Litterbox(exp),
+                        });
+                    }
                 }
                 eprintln!(
                     "Litterbox non-200 ({exp}): {status} {}",
@@ -5047,29 +5209,18 @@ async fn upload_to_litterbox(client: &Client, file_path: &Path, expiry: &str) ->
     None
 }
 
-async fn upload_to_tmpfiles(client: &Client, file_path: &Path) -> Option<String> {
-    let Ok(file) = tokio::fs::File::open(file_path).await else {
-        return None;
-    };
-    let file_name = file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("archive.zip")
-        .to_string();
-    let len = file.metadata().await.ok().map(|m| m.len()).unwrap_or(0);
-    let stream = tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new());
-    let body = reqwest::Body::wrap_stream(stream);
-    let Ok(part) = multipart::Part::stream_with_length(body, len)
-        .file_name(file_name)
-        .mime_str("application/octet-stream")
-    else {
-        return None;
-    };
+async fn upload_to_tmpfiles(
+    client: &Client,
+    file_path: &Path,
+    upload_name: &str,
+    timeout_secs: u64,
+) -> Option<TempUploadResult> {
+    let part = build_file_part(file_path, upload_name, "application/zip").await?;
     let form = multipart::Form::new().part("file", part);
     let Ok(resp) = client
         .post("https://tmpfiles.org/api/v1/upload")
         .multipart(form)
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(timeout_secs))
         .send()
         .await
     else {
@@ -5077,13 +5228,160 @@ async fn upload_to_tmpfiles(client: &Client, file_path: &Path) -> Option<String>
     };
     if resp.status().is_success() {
         if let Ok(v) = resp.json::<Value>().await {
-            if let Some(url) = v.pointer("/data/url").and_then(|u| u.as_str()) {
-                let dl_url = url.replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/");
-                return Some(dl_url);
+            if let Some(raw_url) = v.pointer("/data/url").and_then(|u| u.as_str()) {
+                if let Some(url) = normalize_tmpfiles_dl_url(raw_url) {
+                    return Some(TempUploadResult {
+                        url,
+                        provider: TempProvider::Tmpfiles,
+                    });
+                }
             }
         }
     }
     None
+}
+
+async fn upload_to_temp_storage(
+    client: &Client,
+    file_path: &Path,
+    gofile_token: &str,
+    total_budget_secs: u64,
+) -> Option<TempUploadResult> {
+    let upload_name = temp_upload_filename(file_path);
+    let per_attempt_secs = (total_budget_secs / 2).clamp(15, 60);
+    let fut = async {
+        if let Some(res) =
+            upload_to_gofile(client, file_path, &upload_name, gofile_token, per_attempt_secs).await
+        {
+            return Some(res);
+        }
+        if let Some(res) =
+            upload_to_litterbox(client, file_path, &upload_name, "12h", per_attempt_secs).await
+        {
+            return Some(res);
+        }
+        upload_to_tmpfiles(client, file_path, &upload_name, per_attempt_secs).await
+    };
+    tokio::time::timeout(Duration::from_secs(total_budget_secs), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn build_send_document_keyboard(
+    job_id: i64,
+    is_en: bool,
+    include_temp_button: bool,
+    direct_temp_url: Option<&str>,
+) -> Value {
+    let mut keyboard = Vec::new();
+    if include_temp_button && job_id != 0 {
+        keyboard.push(vec![json!({
+            "text": if is_en { "Temporary Gofile Link (ZIP)" } else { "لینک موقت Gofile (ZIP)" },
+            "icon_custom_emoji_id": "5373342633798167891",
+            "callback_data": format!("dl_link:{job_id}")
+        })]);
+    } else if let Some(url) = direct_temp_url {
+        keyboard.push(vec![json!({
+            "text": if is_en { "Temporary Gofile Link (ZIP)" } else { "لینک موقت Gofile (ZIP)" },
+            "icon_custom_emoji_id": "5373342633798167891",
+            "url": url
+        })]);
+    }
+    if job_id != 0 {
+        keyboard.push(vec![json!({
+            "text": if is_en { "Report File Issue" } else { "گزارش مشکل در فایل" },
+            "icon_custom_emoji_id": "5258382581375723416",
+            "callback_data": format!("rep_err:{job_id}")
+        })]);
+    }
+    keyboard.push(vec![json!({
+        "text": if is_en { "Main Menu" } else { "منوی اصلی" },
+        "icon_custom_emoji_id": "5305757775752620395",
+        "callback_data": "p:home"
+    })]);
+    json!({ "inline_keyboard": keyboard })
+}
+
+fn format_temp_expiry_line(provider: &TempProvider, is_en: bool) -> String {
+    match provider {
+        TempProvider::Gofile => {
+            if is_en {
+                "Unknown (automatically deleted by Gofile after inactivity)".to_string()
+            } else {
+                "نامشخص (توسط Gofile در صورت عدم فعالیت به‌صورت خودکار حذف می‌شود)".to_string()
+            }
+        }
+        TempProvider::Litterbox(exp) => {
+            if is_en {
+                format!("{exp} (automatically deleted afterward)")
+            } else {
+                let fa_exp = match *exp {
+                    "1h" => "۱ ساعت",
+                    "12h" => "۱۲ ساعت",
+                    "24h" => "۲۴ ساعت",
+                    "72h" => "۷۲ ساعت",
+                    other => other,
+                };
+                format!("{fa_exp} (پس از پایان مهلت به‌صورت خودکار حذف می‌شود)")
+            }
+        }
+        TempProvider::Tmpfiles => {
+            if is_en {
+                "Temporary (automatically deleted by host)".to_string()
+            } else {
+                "موقت (حذف خودکار توسط میزبان)".to_string()
+            }
+        }
+    }
+}
+
+async fn send_telegram_document(
+    client: &Client,
+    bot_token: &str,
+    chat_id: &str,
+    archive_path: &Path,
+    file_size: u64,
+    caption: &str,
+    reply_markup: &Value,
+) -> Result<Option<i64>, String> {
+    let file_name = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("chapter.zip")
+        .to_string();
+    let Some(part) = build_file_part(archive_path, &file_name, "application/octet-stream").await
+    else {
+        return Err("Failed to open archive for Telegram upload".to_string());
+    };
+    let form = multipart::Form::new()
+        .text("chat_id", chat_id.to_string())
+        .text("caption", caption.to_string())
+        .text("parse_mode", "HTML")
+        .text("reply_markup", reply_markup.to_string())
+        .part("document", part);
+
+    let resp = client
+        .post(format!("https://api.telegram.org/bot{bot_token}/sendDocument"))
+        .multipart(form)
+        .timeout(Duration::from_secs(180))
+        .send()
+        .await
+        .map_err(|e| format!("Direct file delivery exception: {e}"))?;
+
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if status.is_success() {
+        if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
+            if v.get("ok").and_then(|b| b.as_bool()) != Some(false) {
+                let msg_id = v.pointer("/result/message_id").and_then(|m| m.as_i64());
+                return Ok(msg_id);
+            }
+        } else {
+            return Ok(None);
+        }
+    }
+    Err(format!("Telegram upload failed ({file_size} bytes): {body_text}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5097,7 +5395,8 @@ async fn deliver_to_telegram(
     label: &str,
     archive_format: &str,
     delivery_mode: &str,
-) -> (bool, Option<String>) {
+    gofile_token: &str,
+) -> (bool, Option<String>, Option<String>) {
     let file_size = fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
     let size_mb = file_size as f64 / (1024.0 * 1024.0);
     let file_too_large = file_size as f64 > 49.5 * 1024.0 * 1024.0;
@@ -5107,14 +5406,16 @@ async fn deliver_to_telegram(
     let label_esc = html_escape(label);
 
     let is_en = progress.is_en;
+    let mut preuploaded_temp: Option<TempUploadResult> = None;
+
     if !should_send_link {
         progress
             .update(
                 client,
                 if is_en {
-                    "🚀 Sending file to Telegram..."
+                    "🚀 Sending file & preparing temporary link..."
                 } else {
-                    "🚀 در حال ارسال فایل به تلگرام..."
+                    "🚀 در حال ارسال فایل و آماده‌سازی لینک موقت..."
                 },
                 95,
                 true,
@@ -5129,86 +5430,88 @@ async fn deliver_to_telegram(
                 "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>فایل آماده شد!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5460980668378931880\">⭐</tg-emoji> <i>آماده مطالعه در نرم‌افزارهای کمیک‌خوان و گالری.</i>"
             )
         };
-        let mut keyboard = Vec::new();
-        if progress.job_id != 0 {
-            keyboard.push(vec![json!({
-                "text": if is_en { "Report File Issue" } else { "گزارش مشکل در فایل" },
-                "icon_custom_emoji_id": "5258382581375723416",
-                "callback_data": format!("rep_err:{}", progress.job_id)
-            })]);
-        }
-        keyboard.push(vec![json!({
-            "text": if is_en { "Main Menu" } else { "منوی اصلی" },
-            "icon_custom_emoji_id": "5305757775752620395",
-            "callback_data": "p:home"
-        })]);
-        let reply_markup = json!({ "inline_keyboard": keyboard }).to_string();
+        let initial_markup =
+            build_send_document_keyboard(progress.job_id, is_en, progress.job_id != 0, None);
 
-        if let Ok(file) = tokio::fs::File::open(archive_path).await {
-            let file_name = archive_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("chapter.zip")
-                .to_string();
-            let stream = tokio_util::codec::FramedRead::with_capacity(
-                file,
-                tokio_util::codec::BytesCodec::new(),
-                256 * 1024,
-            );
-            let body = reqwest::Body::wrap_stream(stream);
-            if let Ok(part) = multipart::Part::stream_with_length(body, file_size)
-                .file_name(file_name)
-                .mime_str("application/octet-stream")
-            {
-                let form = multipart::Form::new()
-                    .text("chat_id", chat_id.to_string())
-                    .text("caption", caption)
-                    .text("parse_mode", "HTML")
-                    .text("reply_markup", reply_markup)
-                    .part("document", part);
+        let (tg_res, temp_res) = tokio::join!(
+            send_telegram_document(
+                client,
+                bot_token,
+                chat_id,
+                archive_path,
+                file_size,
+                &caption,
+                &initial_markup,
+            ),
+            upload_to_temp_storage(client, archive_path, gofile_token, 45)
+        );
+        preuploaded_temp = temp_res;
 
-                match client
-                    .post(format!(
-                        "https://api.telegram.org/bot{bot_token}/sendDocument"
-                    ))
-                    .multipart(form)
-                    .timeout(Duration::from_secs(180))
-                    .send()
-                    .await
-                {
-                    Ok(res) if res.status().is_success() => {
-                        progress.delete(client).await;
-                        return (true, None);
+        match tg_res {
+            Ok(sent_msg_id) => {
+                progress.delete(client).await;
+                if let Some(msg_id) = sent_msg_id {
+                    if progress.job_id != 0 && preuploaded_temp.is_none() {
+                        // Remove dead button when all temporary upload hosts failed/timed out
+                        let cleaned =
+                            build_send_document_keyboard(progress.job_id, is_en, false, None);
+                        let _ = client
+                            .post(format!(
+                                "https://api.telegram.org/bot{bot_token}/editMessageReplyMarkup"
+                            ))
+                            .json(&json!({
+                                "chat_id": chat_id,
+                                "message_id": msg_id,
+                                "reply_markup": cleaned
+                            }))
+                            .timeout(Duration::from_secs(5))
+                            .send()
+                            .await;
+                    } else if progress.job_id == 0 {
+                        if let Some(ref temp) = preuploaded_temp {
+                            let updated = build_send_document_keyboard(0, is_en, false, Some(&temp.url));
+                            let _ = client
+                                .post(format!(
+                                    "https://api.telegram.org/bot{bot_token}/editMessageReplyMarkup"
+                                ))
+                                .json(&json!({
+                                    "chat_id": chat_id,
+                                    "message_id": msg_id,
+                                    "reply_markup": updated
+                                }))
+                                .timeout(Duration::from_secs(5))
+                                .send()
+                                .await;
+                        }
                     }
-                    Ok(res) => {
-                        eprintln!(
-                            "Telegram upload failed: {}",
-                            res.text().await.unwrap_or_default()
-                        );
-                    }
-                    Err(e) => eprintln!("Direct file delivery exception: {e}"),
                 }
+                return (true, None, preuploaded_temp.map(|t| t.url));
+            }
+            Err(err_msg) => {
+                eprintln!("{err_msg}");
             }
         }
     }
 
-    progress
-        .update(
-            client,
-            if is_en {
-                "🌐 Preparing direct download link..."
-            } else {
-                "🌐 در حال آماده‌سازی لینک مستقیم دانلود..."
-            },
-            92,
-            true,
-        )
-        .await;
-    let link_url = match upload_to_litterbox(client, archive_path, "12h").await {
-        Some(u) => Some(u),
-        None => upload_to_tmpfiles(client, archive_path).await,
+    let upload_result = if let Some(existing) = preuploaded_temp {
+        Some(existing)
+    } else {
+        progress
+            .update(
+                client,
+                if is_en {
+                    "🌐 Preparing direct download link..."
+                } else {
+                    "🌐 در حال آماده‌سازی لینک مستقیم دانلود..."
+                },
+                92,
+                true,
+            )
+            .await;
+        upload_to_temp_storage(client, archive_path, gofile_token, 150).await
     };
-    let Some(link_url) = link_url else {
+
+    let Some(upload) = upload_result else {
         progress
             .send_error(
                 client,
@@ -5219,9 +5522,15 @@ async fn deliver_to_telegram(
                 },
             )
             .await;
-        return (false, Some("Failed to upload to temporary storage".to_string()));
+        return (
+            false,
+            Some("Failed to upload to temporary storage".to_string()),
+            None,
+        );
     };
 
+    let link_url = upload.url.clone();
+    let expiry_text = format_temp_expiry_line(&upload.provider, is_en);
     let reason_text = if is_en {
         if file_too_large {
             "Due to large file size (over 50 MB)"
@@ -5236,16 +5545,16 @@ async fn deliver_to_telegram(
 
     let msg_text = if is_en {
         format!(
-            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>File Ready!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>Format:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}, your temporary direct download link is ready:\n\n🔗 <a href=\"{link_url}\"><b>Direct Download {fmt_upper} (Click here)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>Link expiry:</b> 12 hours (automatically deleted afterward)."
+            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>File Ready!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>Format:</b> <code>ZIP</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}, your temporary direct download link is ready:\n\n🔗 <a href=\"{link_url}\"><b>Direct Download ZIP (Click here)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>Link expiry:</b> {expiry_text}."
         )
     } else {
         format!(
-            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>فایل آماده شد!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}، لینک دانلود مستقیم موقت برای شما ایجاد شد:\n\n🔗 <a href=\"{link_url}\"><b>دانلود مستقیم فایل {fmt_upper} (کلیک کنید)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>اعتبار لینک:</b> ۱۲ ساعت (پس از پایان مهلت به صورت خودکار حذف می‌شود)."
+            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>فایل آماده شد!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>ZIP</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}، لینک دانلود مستقیم موقت برای شما ایجاد شد:\n\n🔗 <a href=\"{link_url}\"><b>دانلود مستقیم فایل ZIP (کلیک کنید)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>اعتبار لینک:</b> {expiry_text}."
         )
     };
 
     let mut rows = vec![vec![json!({
-        "text": if is_en { format!("Direct Download ({fmt_upper} - {size_mb:.1}MB)") } else { format!("دانلود مستقیم ({fmt_upper} - {size_mb:.1}MB)") },
+        "text": if is_en { format!("Direct Download (ZIP - {size_mb:.1}MB)") } else { format!("دانلود مستقیم (ZIP - {size_mb:.1}MB)") },
         "icon_custom_emoji_id": "5373342633798167891",
         "url": link_url
     })]];
@@ -5280,7 +5589,7 @@ async fn deliver_to_telegram(
             .await
         {
             if res.status().is_success() {
-                return (true, None);
+                return (true, None, Some(upload.url));
             }
         }
     }
@@ -5299,8 +5608,8 @@ async fn deliver_to_telegram(
         .send()
         .await
     {
-        Ok(res) => (res.status().is_success(), None),
-        Err(e) => (false, Some(e.to_string())),
+        Ok(res) => (res.status().is_success(), None, Some(upload.url)),
+        Err(e) => (false, Some(e.to_string()), Some(upload.url)),
     }
 }
 
@@ -5315,6 +5624,26 @@ struct RunOutcome {
     pages_count: usize,
     images_count: usize,
     exit_code: i32,
+    temp_link: Option<String>,
+}
+
+impl RunOutcome {
+    fn failed(
+        err_msg: impl Into<String>,
+        file_size: Option<u64>,
+        pages_count: usize,
+        images_count: usize,
+    ) -> Self {
+        Self {
+            status: "failed",
+            err_msg: Some(err_msg.into()),
+            file_size,
+            pages_count,
+            images_count,
+            exit_code: 1,
+            temp_link: None,
+        }
+    }
 }
 
 async fn run_pipeline(
@@ -5327,14 +5656,7 @@ async fn run_pipeline(
     let label_esc = html_escape(&args.label);
 
     let Ok(tmp_dir) = tempfile::tempdir() else {
-        return RunOutcome {
-            status: "failed",
-            err_msg: Some("Failed to create temp directory".to_string()),
-            file_size: None,
-            pages_count: 0,
-            images_count: 0,
-            exit_code: 1,
-        };
+        return RunOutcome::failed("Failed to create temp directory", None, 0, 0);
     };
 
     let img_dir = tmp_dir.path().join("images");
@@ -5403,14 +5725,7 @@ async fn run_pipeline(
                 )
             };
             progress.send_error(client, &lock_body).await;
-            return RunOutcome {
-                status: "failed",
-                err_msg: Some(msg),
-                file_size: None,
-                pages_count: 0,
-                images_count: 0,
-                exit_code: 1,
-            };
+            return RunOutcome::failed(msg, None, 0, 0);
         }
         Err(AppError::CloudflareBlocked(cbe)) => {
             eprintln!("[AmoDL] Cloudflare blocked error: {cbe}");
@@ -5426,14 +5741,7 @@ async fn run_pipeline(
                 )
             };
             progress.send_error(client, &cf_body).await;
-            return RunOutcome {
-                status: "failed",
-                err_msg: Some(cbe),
-                file_size: None,
-                pages_count: 0,
-                images_count: 0,
-                exit_code: 1,
-            };
+            return RunOutcome::failed(cbe, None, 0, 0);
         }
         Err(AppError::Other(e)) => {
             eprintln!("[AmoDL] Extraction error: {e}");
@@ -5451,14 +5759,7 @@ async fn run_pipeline(
                     ),
                 )
                 .await;
-            return RunOutcome {
-                status: "failed",
-                err_msg: Some(e),
-                file_size: None,
-                pages_count: 0,
-                images_count: 0,
-                exit_code: 1,
-            };
+            return RunOutcome::failed(e, None, 0, 0);
         }
     };
 
@@ -5474,14 +5775,7 @@ async fn run_pipeline(
                 &format!("<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> <b>خطا در دریافت صفحات:</b> {msg}\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> {title_esc}\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> {label_esc}"),
             )
             .await;
-        return RunOutcome {
-            status: "failed",
-            err_msg: Some(msg),
-            file_size: None,
-            pages_count,
-            images_count: 0,
-            exit_code: 1,
-        };
+        return RunOutcome::failed(msg, None, pages_count, 0);
     }
 
     let proxy_cfg = build_worker_proxy_config(&args.callback_url, &args.bot_token);
@@ -5514,14 +5808,7 @@ async fn run_pipeline(
                 ),
             )
             .await;
-        return RunOutcome {
-            status: "failed",
-            err_msg: Some(msg),
-            file_size: None,
-            pages_count,
-            images_count,
-            exit_code: 1,
-        };
+        return RunOutcome::failed(msg, None, pages_count, images_count);
     }
 
     let raw_total_size: u64 = images
@@ -5602,14 +5889,12 @@ async fn run_pipeline(
         Ok(sz) => sz,
         Err(e) => {
             eprintln!("[AmoDL] Archive creation failed: {e}");
-            return RunOutcome {
-                status: "failed",
-                err_msg: Some(format!("Archive creation error: {e}")),
-                file_size: None,
+            return RunOutcome::failed(
+                format!("Archive creation error: {e}"),
+                None,
                 pages_count,
                 images_count,
-                exit_code: 1,
-            };
+            );
         }
     };
     println!("[AmoDL] Archive created: {final_file_size} bytes");
@@ -5630,17 +5915,10 @@ async fn run_pipeline(
                 ),
             )
             .await;
-        return RunOutcome {
-            status: "failed",
-            err_msg: Some(msg),
-            file_size: Some(final_file_size),
-            pages_count,
-            images_count,
-            exit_code: 1,
-        };
+        return RunOutcome::failed(msg, Some(final_file_size), pages_count, images_count);
     }
 
-    let (success, err) = deliver_to_telegram(
+    let (success, err, temp_link) = deliver_to_telegram(
         client,
         &progress,
         &args.bot_token,
@@ -5650,6 +5928,7 @@ async fn run_pipeline(
         &args.label,
         &args.format,
         &args.delivery_mode,
+        &args.gofile_token,
     )
     .await;
 
@@ -5662,6 +5941,7 @@ async fn run_pipeline(
             pages_count,
             images_count,
             exit_code: 0,
+            temp_link,
         }
     } else {
         let e_msg = err.unwrap_or_else(|| "Delivery to Telegram failed".to_string());
@@ -5672,14 +5952,7 @@ async fn run_pipeline(
             format!("❌ خطا در تحویل فایل: {e_msg}")
         };
         progress.send_error(client, &delivery_err).await;
-        RunOutcome {
-            status: "failed",
-            err_msg: Some(e_msg),
-            file_size: Some(final_file_size),
-            pages_count,
-            images_count,
-            exit_code: 1,
-        }
+        RunOutcome::failed(e_msg, Some(final_file_size), pages_count, images_count)
     }
 }
 
@@ -5776,6 +6049,7 @@ async fn main() {
                 "job_id": numeric_job_id,
                 "status": "completed",
                 "file_size": outcome.file_size,
+                "temp_link": outcome.temp_link,
             })
         };
 
@@ -7191,5 +7465,83 @@ mod tests {
             matches!(locked_res, Err(AppError::ChapterLocked(_))),
             "expected chapter 23 ChapterLocked, got {locked_res:?}"
         );
+    }
+
+    #[test]
+    fn test_temp_upload_helpers_and_keyboard() {
+        assert_eq!(
+            temp_upload_filename(Path::new("/tmp/Ch. 10 - Solo Leveling.cbz")),
+            "Ch. 10 - Solo Leveling.zip"
+        );
+        assert_eq!(
+            temp_upload_filename(Path::new("/tmp/Ch. 10 - Solo Leveling.zip")),
+            "Ch. 10 - Solo Leveling.zip"
+        );
+        assert_eq!(temp_upload_filename(Path::new("")), "archive.zip");
+
+        assert_eq!(
+            parse_valid_http_url("  https://gofile.io/d/AbC123  ", &["gofile.io"]),
+            Some("https://gofile.io/d/AbC123".to_string())
+        );
+        assert_eq!(
+            parse_valid_http_url("https://evil.example/d/AbC123", &["gofile.io"]),
+            None
+        );
+        assert_eq!(
+            parse_valid_http_url("javascript:alert(1)", &["gofile.io"]),
+            None
+        );
+
+        assert_eq!(
+            normalize_tmpfiles_dl_url("http://tmpfiles.org/12345/ch1.zip"),
+            Some("https://tmpfiles.org/dl/12345/ch1.zip".to_string())
+        );
+        assert_eq!(
+            normalize_tmpfiles_dl_url("https://tmpfiles.org/dl/12345/ch1.zip"),
+            Some("https://tmpfiles.org/dl/12345/ch1.zip".to_string())
+        );
+        assert_eq!(
+            normalize_tmpfiles_dl_url("https://not-tmpfiles.org/12345/ch1.zip"),
+            None
+        );
+
+        let gofile_ok = json!({
+            "status": "ok",
+            "data": {
+                "downloadPage": "https://gofile.io/d/x7k2p9Qm",
+                "parentFolderCode": "x7k2p9Qm"
+            }
+        });
+        assert_eq!(
+            parse_gofile_upload_response(&gofile_ok),
+            Some("https://gofile.io/d/x7k2p9Qm".to_string())
+        );
+
+        let gofile_folder_only = json!({
+            "status": "ok",
+            "data": { "parentFolderCode": "z9a8b7" }
+        });
+        assert_eq!(
+            parse_gofile_upload_response(&gofile_folder_only),
+            Some("https://gofile.io/d/z9a8b7".to_string())
+        );
+
+        let gofile_err = json!({ "status": "error-notFound", "data": {} });
+        assert_eq!(parse_gofile_upload_response(&gofile_err), None);
+
+        let kb_job = build_send_document_keyboard(42, false, true, None);
+        let rows = kb_job["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][0]["callback_data"], "dl_link:42");
+        assert_eq!(rows[1][0]["callback_data"], "rep_err:42");
+        assert_eq!(rows[2][0]["callback_data"], "p:home");
+
+        let kb_cleaned = build_send_document_keyboard(42, false, false, None);
+        assert_eq!(kb_cleaned["inline_keyboard"].as_array().unwrap().len(), 2);
+
+        let kb_manual = build_send_document_keyboard(0, true, false, Some("https://gofile.io/d/abc"));
+        let manual_rows = kb_manual["inline_keyboard"].as_array().unwrap();
+        assert_eq!(manual_rows.len(), 2);
+        assert_eq!(manual_rows[0][0]["url"], "https://gofile.io/d/abc");
     }
 }
