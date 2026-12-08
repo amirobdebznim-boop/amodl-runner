@@ -5914,10 +5914,25 @@ async fn deliver_to_telegram(
             Ok(sent_msg_id) => {
                 progress.delete(client).await;
                 if let Some(msg_id) = sent_msg_id {
-                    if progress.job_id != 0 && preuploaded_temp.is_none() {
+                    let updated_markup = if let Some(ref temp) = preuploaded_temp {
+                        Some(build_send_document_keyboard(
+                            progress.job_id,
+                            is_en,
+                            false,
+                            Some(&temp.url),
+                        ))
+                    } else if progress.job_id != 0 {
                         // Remove dead button when all temporary upload hosts failed/timed out
-                        let cleaned =
-                            build_send_document_keyboard(progress.job_id, is_en, false, None);
+                        Some(build_send_document_keyboard(
+                            progress.job_id,
+                            is_en,
+                            false,
+                            None,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(reply_markup) = updated_markup {
                         let _ = client
                             .post(format!(
                                 "https://api.telegram.org/bot{bot_token}/editMessageReplyMarkup"
@@ -5925,27 +5940,11 @@ async fn deliver_to_telegram(
                             .json(&json!({
                                 "chat_id": chat_id,
                                 "message_id": msg_id,
-                                "reply_markup": cleaned
+                                "reply_markup": reply_markup
                             }))
                             .timeout(Duration::from_secs(5))
                             .send()
                             .await;
-                    } else if progress.job_id == 0 {
-                        if let Some(ref temp) = preuploaded_temp {
-                            let updated = build_send_document_keyboard(0, is_en, false, Some(&temp.url));
-                            let _ = client
-                                .post(format!(
-                                    "https://api.telegram.org/bot{bot_token}/editMessageReplyMarkup"
-                                ))
-                                .json(&json!({
-                                    "chat_id": chat_id,
-                                    "message_id": msg_id,
-                                    "reply_markup": updated
-                                }))
-                                .timeout(Duration::from_secs(5))
-                                .send()
-                                .await;
-                        }
                     }
                 }
                 return (true, None, preuploaded_temp.map(|t| t.url));
@@ -8043,6 +8042,15 @@ mod tests {
         let manual_rows = kb_manual["inline_keyboard"].as_array().unwrap();
         assert_eq!(manual_rows.len(), 2);
         assert_eq!(manual_rows[0][0]["url"], "https://gofile.io/d/abc");
+
+        let kb_job_direct =
+            build_send_document_keyboard(42, false, false, Some("https://gofile.io/d/abc"));
+        let direct_rows = kb_job_direct["inline_keyboard"].as_array().unwrap();
+        assert_eq!(direct_rows.len(), 3);
+        assert_eq!(direct_rows[0][0]["url"], "https://gofile.io/d/abc");
+        assert!(direct_rows[0][0].get("callback_data").is_none());
+        assert_eq!(direct_rows[1][0]["callback_data"], "rep_err:42");
+        assert_eq!(direct_rows[2][0]["callback_data"], "p:home");
     }
 
     #[test]
