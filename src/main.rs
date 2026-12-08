@@ -37,7 +37,7 @@ static VALIR_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static NEXT_SERIES_IMG_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:/uploads|/images)/series/[^\s"'\\<>]+?\.(?:webp|jpg|jpeg|png|avif)"#).unwrap()
+    Regex::new(r#"(?:https?://[^\s"'\\<>]+)?(?:/uploads|/images)/series/[^\s"'\\<>]+?\.(?:webp|jpg|jpeg|png|avif)(?:\?[^\s"'\\<>]*)?"#).unwrap()
 });
 
 static AJAX_RE_CH: LazyLock<Regex> = LazyLock::new(|| {
@@ -1338,7 +1338,25 @@ async fn extract_ajax_pages(
     }
 }
 
-async fn fetch_html_via_cffi(url: &str) -> Option<String> {
+const CURL_STATUS_MARKER: &str = "\n__AMODL_STATUS__:";
+
+fn split_status_marker(raw: &str) -> (Option<u16>, String) {
+    if let Some(idx) = raw.rfind(CURL_STATUS_MARKER) {
+        let body = raw[..idx].to_string();
+        let status_str = raw[idx + CURL_STATUS_MARKER.len()..].trim();
+        let status = status_str.parse::<u16>().ok();
+        return (status, body);
+    }
+    (None, raw.to_string())
+}
+
+fn http_not_found_error(status: u16) -> AppError {
+    AppError::Other(format!(
+        "صفحه چپتر در سورس یافت نشد (HTTP {status}). ممکن است لینک چپتر اشتباه باشد یا حذف شده باشد."
+    ))
+}
+
+async fn fetch_html_via_cffi_with_status(url: &str) -> (Option<u16>, Option<String>) {
     let py_code = r#"
 import sys, site, importlib
 try:
@@ -1354,24 +1372,29 @@ from curl_cffi import requests
 url = sys.argv[1]
 try:
     r = requests.get(url, impersonate="chrome120", timeout=20)
-    if r.status_code == 200 or r.status_code in (403, 503):
+    if r.status_code == 200 or r.status_code in (403, 404, 410, 503):
         sys.stdout.write(r.text)
+    sys.stdout.write(f"\n__AMODL_STATUS__:{r.status_code}")
 except Exception as e:
     sys.stderr.write(f"[AmoDL] cffi fetch error: {e}\n")
 "#;
-    let out = Command::new("python3")
+    let Ok(out) = Command::new("python3")
         .args(["-c", py_code, url])
         .output()
         .await
-        .ok()?;
+    else {
+        return (None, None);
+    };
     if !out.stderr.is_empty() {
         eprintln!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
     if out.status.success() && !out.stdout.is_empty() {
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        return Some(text);
+        let raw = String::from_utf8_lossy(&out.stdout).to_string();
+        let (status, body) = split_status_marker(&raw);
+        let body_opt = if body.is_empty() { None } else { Some(body) };
+        return (status, body_opt);
     }
-    None
+    (None, None)
 }
 
 async fn fetch_html_resilient(
@@ -1380,6 +1403,8 @@ async fn fetch_html_resilient(
     referer: &str,
 ) -> Result<String, AppError> {
     let mut html_text = String::new();
+    let mut last_http_status: Option<u16> = None;
+
     if let Ok(res) = client
         .get(chapter_url.as_str())
         .header("User-Agent", USER_AGENT)
@@ -1388,13 +1413,18 @@ async fn fetch_html_resilient(
         .send()
         .await
     {
-        if res.status().is_success() {
+        let status = res.status();
+        let code = status.as_u16();
+        if status.is_success() {
             *chapter_url = res.url().to_string();
             html_text = res.text().await.unwrap_or_default();
-        } else if res.status().as_u16() == 403 || res.status().as_u16() == 503 {
+        } else {
+            last_http_status = Some(code);
             let body = res.text().await.unwrap_or_default();
             if is_cloudflare_challenge(&body) {
                 html_text = body;
+            } else if code == 404 || code == 410 {
+                return Err(http_not_found_error(code));
             }
         }
     }
@@ -1402,24 +1432,70 @@ async fn fetch_html_resilient(
     // shortcut: uses system curl binary as fallback instead of Python curl_cffi Chrome JA3 impersonation, upgrade to `rquest` crate if strict JA3 spoofing is needed.
     if html_text.is_empty() {
         if let Ok(out) = Command::new("curl")
-            .args(["-sSL", "--max-time", "25", "-A", USER_AGENT, chapter_url.as_str()])
+            .args([
+                "-sSL",
+                "-w",
+                "\n__AMODL_STATUS__:%{http_code}",
+                "--max-time",
+                "25",
+                "-A",
+                USER_AGENT,
+                chapter_url.as_str(),
+            ])
             .output()
             .await
         {
-            let body = String::from_utf8_lossy(&out.stdout).to_string();
-            if !body.is_empty() {
+            let raw = String::from_utf8_lossy(&out.stdout).to_string();
+            let (status_opt, body) = split_status_marker(&raw);
+            if let Some(code) = status_opt.filter(|&c| c > 0) {
+                if (200..300).contains(&code) {
+                    if !body.is_empty() {
+                        html_text = body;
+                    }
+                } else {
+                    last_http_status = Some(code);
+                    if is_cloudflare_challenge(&body) {
+                        html_text = body;
+                    } else if code == 404 || code == 410 {
+                        return Err(http_not_found_error(code));
+                    }
+                }
+            } else if !body.is_empty() {
                 html_text = body;
             }
         }
     }
 
     if html_text.is_empty() || is_cloudflare_challenge(&html_text) {
-        if let Some(cffi_html) = fetch_html_via_cffi(chapter_url.as_str()).await {
-            html_text = cffi_html;
+        let (cffi_status, cffi_body) = fetch_html_via_cffi_with_status(chapter_url.as_str()).await;
+        if let Some(code) = cffi_status {
+            if (200..300).contains(&code) {
+                if let Some(body) = cffi_body {
+                    html_text = body;
+                }
+            } else {
+                last_http_status = Some(code);
+                if let Some(body) = cffi_body {
+                    if is_cloudflare_challenge(&body) {
+                        html_text = body;
+                    } else if code == 404 || code == 410 {
+                        return Err(http_not_found_error(code));
+                    }
+                } else if code == 404 || code == 410 {
+                    return Err(http_not_found_error(code));
+                }
+            }
+        } else if let Some(body) = cffi_body {
+            html_text = body;
         }
     }
 
     if html_text.is_empty() {
+        if let Some(code) = last_http_status {
+            return Err(AppError::Other(format!(
+                "دریافت صفحه از سورس با خطای HTTP {code} مواجه شد."
+            )));
+        }
         return Err(AppError::Other(
             "دریافت محتوای صفحه با خطا مواجه شد یا سورس در دسترس نیست.".to_string(),
         ));
@@ -4014,6 +4090,383 @@ async fn extract_ninkocomics_pages(client: &Client, chapter_url: &str) -> Result
     parse_ninkocomics_pages_json(&val)
 }
 
+fn is_godamh_host(host: &str) -> bool {
+    let h = host.to_lowercase();
+    h == "godamh.com" || h.ends_with(".godamh.com")
+}
+
+fn is_flamecomics_host(host: &str) -> bool {
+    let h = host.to_lowercase();
+    h == "flamecomics.xyz" || h.ends_with(".flamecomics.xyz")
+}
+
+fn parse_godamh_chapter_meta(html: &str) -> Option<(String, String, String)> {
+    static MID_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"data-mid=["'](\d+)["']"#).unwrap());
+    static MS_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"data-ms=["'](\d+)["']"#).unwrap());
+    static CS_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"data-cs=["'](\d+)["']"#).unwrap());
+    static API_HOST_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"data-api-host=["'](https?://[^"']+)["']"#).unwrap());
+
+    let mid = MID_RE
+        .captures(html)
+        .or_else(|| MS_RE.captures(html))
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())?;
+    let cid = CS_RE
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())?;
+    let api_host = API_HOST_RE
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "https://v2.apikk.top".to_string());
+    Some((mid, cid, api_host))
+}
+
+fn decode_godamh_images_encrypted(enc: &str) -> Option<Vec<String>> {
+    const PREFIX: &str = "J7r";
+    const SUFFIX: &str = "nQ";
+    const MARKER_KD: &str = "kD";
+    const MARKER_W4S: &str = "W4s";
+    const SRC: &[u8] = b"_-9876543210abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const DST: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let body = enc.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    if !body.is_ascii() {
+        return None;
+    }
+    let blen = body.len();
+    if blen < MARKER_KD.len() + MARKER_W4S.len() + 1 {
+        return None;
+    }
+    let n = blen - MARKER_KD.len() - MARKER_W4S.len();
+    let chunk_count = n / 3;
+    let pos_kd = (n + 1) / 3;
+    let seg_len = n - chunk_count - pos_kd;
+
+    if pos_kd + 2 + seg_len + 3 > blen {
+        return None;
+    }
+    if &body[pos_kd..pos_kd + 2] != MARKER_KD
+        || &body[pos_kd + 2 + seg_len..pos_kd + 2 + seg_len + 3] != MARKER_W4S
+    {
+        return None;
+    }
+
+    let part_a = &body[..pos_kd];
+    let part_b = &body[pos_kd + 2..pos_kd + 2 + seg_len];
+    let part_c = &body[pos_kd + 2 + seg_len + 3..];
+    if part_c.len() != chunk_count {
+        return None;
+    }
+
+    let mut lut = [b'?'; 256];
+    for (&s, &d) in SRC.iter().zip(DST.iter()) {
+        lut[s as usize] = d;
+    }
+
+    let payload: Vec<u8> = [part_c.as_bytes(), part_a.as_bytes(), part_b.as_bytes()].concat();
+    let mut b64 = Vec::with_capacity(payload.len() + 4);
+    for (chunk_idx, chunk) in payload.chunks(7).enumerate() {
+        if chunk_idx % 2 == 1 {
+            for &b in chunk.iter().rev() {
+                let mapped = lut[b as usize];
+                if mapped == b'?' {
+                    return None;
+                }
+                b64.push(mapped);
+            }
+        } else {
+            for &b in chunk.iter() {
+                let mapped = lut[b as usize];
+                if mapped == b'?' {
+                    return None;
+                }
+                b64.push(mapped);
+            }
+        }
+    }
+
+    let rem = b64.len() % 4;
+    if rem != 0 {
+        b64.extend(std::iter::repeat_n(b'=', 4 - rem));
+    }
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let decoded = STANDARD.decode(&b64).ok()?;
+    let arr: Vec<Value> = serde_json::from_slice(&decoded).ok()?;
+    let mut entries: Vec<(u64, String)> = arr
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| {
+            let order = v.get("order").and_then(|o| o.as_u64()).unwrap_or(idx as u64);
+            let url = v.get("url").and_then(|u| u.as_str())?.trim().to_string();
+            if url.is_empty() {
+                return None;
+            }
+            Some((order, url))
+        })
+        .collect();
+    entries.sort_by_key(|(o, _)| *o);
+    Some(entries.into_iter().map(|(_, u)| u).collect())
+}
+
+fn parse_godamh_getinfo_json(val: &Value) -> Result<(Vec<String>, Option<u64>), AppError> {
+    let line = val
+        .pointer("/data/info/images/line")
+        .and_then(|v| v.as_u64());
+    let images_val = val.pointer("/data/info/images/images");
+
+    let rels: Vec<String> = if let Some(enc) = images_val.and_then(|v| v.as_str()) {
+        decode_godamh_images_encrypted(enc).ok_or_else(|| {
+            AppError::Other("رمزگشایی لیست تصاویر چپتر GoDaMH ناموفق بود.".to_string())
+        })?
+    } else if let Some(arr) = images_val.and_then(|v| v.as_array()) {
+        let mut entries: Vec<(u64, String)> = arr
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                if let Some(s) = item.as_str() {
+                    let t = s.trim().to_string();
+                    return (!t.is_empty()).then_some((idx as u64, t));
+                }
+                let order = item.get("order").and_then(|o| o.as_u64()).unwrap_or(idx as u64);
+                let url = item.get("url").and_then(|u| u.as_str())?.trim().to_string();
+                (!url.is_empty()).then_some((order, url))
+            })
+            .collect();
+        entries.sort_by_key(|(o, _)| *o);
+        entries.into_iter().map(|(_, u)| u).collect()
+    } else {
+        Vec::new()
+    };
+
+    if rels.is_empty() {
+        return Err(AppError::Other(
+            "تصویری در پاسخ API چپتر GoDaMH یافت نشد.".to_string(),
+        ));
+    }
+    Ok((dedup_strings(rels), line))
+}
+
+fn godamh_cdn_candidates(line: Option<u64>) -> &'static [&'static str] {
+    if line == Some(2) {
+        &[
+            "https://c-nd2-1.6wm.top",
+            "https://t-nd2-1.6wm.top",
+            "https://c-nd3-1.6wm.top",
+            "https://t-nd3-1.6wm.top",
+        ]
+    } else {
+        &[
+            "https://c-nd3-1.6wm.top",
+            "https://t-nd3-1.6wm.top",
+            "https://c-nd2-1.6wm.top",
+            "https://t-nd2-1.6wm.top",
+        ]
+    }
+}
+
+fn join_godamh_cdn_url(host: &str, rel: &str) -> String {
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return rel.to_string();
+    }
+    let clean_host = host.trim_end_matches('/');
+    if rel.starts_with('/') {
+        format!("{clean_host}{rel}")
+    } else {
+        format!("{clean_host}/{rel}")
+    }
+}
+
+async fn probe_godamh_cdn_host(
+    client: &Client,
+    rel_path: &str,
+    referer: &str,
+    line: Option<u64>,
+) -> String {
+    let candidates = godamh_cdn_candidates(line);
+    for &host in candidates {
+        let probe_url = join_godamh_cdn_url(host, rel_path);
+        if let Ok(res) = client
+            .head(&probe_url)
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", referer)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        {
+            if res.status().is_success() {
+                return host.to_string();
+            }
+        }
+        if let Ok(res) = client
+            .get(&probe_url)
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", referer)
+            .header("Range", "bytes=0-63")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        {
+            if res.status().is_success() || res.status().as_u16() == 206 {
+                return host.to_string();
+            }
+        }
+    }
+    candidates[0].to_string()
+}
+
+async fn extract_godamh_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let mut target_url = chapter_url.trim().to_string();
+    let html = fetch_html_resilient(client, &mut target_url, "https://godamh.com/").await?;
+
+    let (mid, cid, api_host) = parse_godamh_chapter_meta(&html).ok_or_else(|| {
+        AppError::Other("شناسه چپتر (data-mid/data-cs) در صفحه GoDaMH یافت نشد.".to_string())
+    })?;
+
+    let primary_api = format!("{api_host}/api/v2/chapter/getinfo?m={mid}&c={cid}");
+    let val = match fetch_json_get_resilient(
+        client,
+        &primary_api,
+        "https://godamh.com",
+        &target_url,
+        "GoDaMH",
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(primary_err) => {
+            if api_host != "https://api-get-v3.mgsearcher.com" {
+                let fallback_api = format!(
+                    "https://api-get-v3.mgsearcher.com/api/v2/chapter/getinfo?m={mid}&c={cid}"
+                );
+                fetch_json_get_resilient(
+                    client,
+                    &fallback_api,
+                    "https://godamh.com",
+                    &target_url,
+                    "GoDaMH",
+                )
+                .await
+                .map_err(|_| primary_err)?
+            } else {
+                return Err(primary_err);
+            }
+        }
+    };
+
+    let (rels, line) = parse_godamh_getinfo_json(&val)?;
+    if rels[0].starts_with("http://") || rels[0].starts_with("https://") {
+        return Ok(rels.into_iter().map(PageItem::Single).collect());
+    }
+
+    let cdn_host = probe_godamh_cdn_host(client, &rels[0], &target_url, line).await;
+    let urls = rels
+        .into_iter()
+        .map(|rel| PageItem::Single(join_godamh_cdn_url(&cdn_host, &rel)))
+        .collect();
+    Ok(urls)
+}
+
+fn parse_flamecomics_pages_from_html(html: &str, chapter_url: &str) -> Vec<PageItem> {
+    let doc = Html::parse_document(html);
+    if let Ok(sel) = Selector::parse("img[src*='/uploads/images/series/']") {
+        let mut urls = Vec::new();
+        for el in doc.select(&sel) {
+            if let Some(src) = el.value().attr("src") {
+                let trimmed = src.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with("data:")
+                    && !lower.contains("thumbnail")
+                    && !lower.contains("/cover")
+                    && !AD_IMG_RE.is_match(trimmed)
+                {
+                    urls.push(resolve_url(chapter_url, trimmed));
+                }
+            }
+        }
+        let deduped = dedup_strings(urls);
+        if !deduped.is_empty() {
+            return deduped.into_iter().map(PageItem::Single).collect();
+        }
+    }
+
+    // Fallback: parse __NEXT_DATA__ props.pageProps.chapter.{series_id, token, images}
+    if let Ok(next_sel) = Selector::parse("script#__NEXT_DATA__") {
+        if let Some(script_el) = doc.select(&next_sel).next() {
+            let raw_json: String = script_el.text().collect();
+            if let Ok(val) = serde_json::from_str::<Value>(&raw_json) {
+                if let Some(ch) = val.pointer("/props/pageProps/chapter") {
+                    let series_id = ch
+                        .get("series_id")
+                        .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+                        .unwrap_or_default();
+                    let token = ch.get("token").and_then(|v| v.as_str()).unwrap_or("");
+                    if !series_id.is_empty() && !token.is_empty() {
+                        let mut indexed: Vec<(usize, String)> = Vec::new();
+                        if let Some(obj) = ch.get("images").and_then(|v| v.as_object()) {
+                            for (k, v) in obj {
+                                let idx = k.parse::<usize>().unwrap_or(usize::MAX);
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    if !name.trim().is_empty() {
+                                        indexed.push((
+                                            idx,
+                                            format!("https://cdn.flamecomics.xyz/uploads/images/series/{series_id}/{token}/{}", name.trim()),
+                                        ));
+                                    }
+                                }
+                            }
+                        } else if let Some(arr) = ch.get("images").and_then(|v| v.as_array()) {
+                            for (idx, v) in arr.iter().enumerate() {
+                                if let Some(name) = v
+                                    .get("name")
+                                    .and_then(|n| n.as_str())
+                                    .or_else(|| v.as_str())
+                                {
+                                    if !name.trim().is_empty() {
+                                        let u = if name.starts_with("http") {
+                                            name.trim().to_string()
+                                        } else {
+                                            format!("https://cdn.flamecomics.xyz/uploads/images/series/{series_id}/{token}/{}", name.trim())
+                                        };
+                                        indexed.push((idx, u));
+                                    }
+                                }
+                            }
+                        }
+                        indexed.sort_by_key(|(idx, _)| *idx);
+                        let urls = dedup_strings(indexed.into_iter().map(|(_, u)| u).collect());
+                        if !urls.is_empty() {
+                            return urls.into_iter().map(PageItem::Single).collect();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    vec![]
+}
+
+async fn extract_flamecomics_pages(
+    client: &Client,
+    chapter_url: &str,
+) -> Result<Vec<PageItem>, AppError> {
+    let mut target_url = chapter_url.trim().to_string();
+    let html = fetch_html_resilient(client, &mut target_url, "https://flamecomics.xyz/").await?;
+    if is_clean_html_locked(&html) {
+        return Err(AppError::ChapterLocked(
+            "این چپتر قفل/پولی است و هنوز رایگان نشده است.".to_string(),
+        ));
+    }
+    Ok(parse_flamecomics_pages_from_html(&html, &target_url))
+}
+
 async fn get_chapter_page_urls(
     client: &Client,
     chapter_url: &str,
@@ -4023,6 +4476,14 @@ async fn get_chapter_page_urls(
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
         .unwrap_or_default();
+
+    if is_godamh_host(&host) {
+        return extract_godamh_pages(client, chapter_url).await;
+    }
+
+    if is_flamecomics_host(&host) {
+        return extract_flamecomics_pages(client, chapter_url).await;
+    }
 
     if is_ninkocomics_host(&host) {
         return extract_ninkocomics_pages(client, chapter_url).await;
@@ -4445,6 +4906,8 @@ fn effective_image_referer<'a>(url: &str, fallback_referer: &'a str) -> &'a str 
         "https://mangahub.io/"
     } else if url.contains("ridicdn.net") || url.contains("ridibooks.com") {
         "https://ridibooks.com/"
+    } else if url.contains("6wm.top") || url.contains("g-mh.online") {
+        "https://godamh.com/"
     } else if url.contains("kakao.com") || url.contains("kakaocdn.net") || url.contains("kakaoentcdn.com") {
         "https://page.kakao.com/"
     } else if url.contains("ninkocomics.com") {
@@ -5766,8 +6229,13 @@ async fn run_pipeline(
     let pages_count = pages.len();
     println!("[AmoDL] Discovered {pages_count} pages");
     if pages_count < 1 {
-        let msg = "تصاویر این چپتر یافت نشد یا سورس توسط سیستم ضدربات (Cloudflare) مسدود شده است."
-            .to_string();
+        let msg = if progress.is_en {
+            "No images were found on this chapter page (the chapter may be empty or unsupported)."
+                .to_string()
+        } else {
+            "هیچ تصویری در صفحه این چپتر یافت نشد (ممکن است چپتر خالی باشد یا ساختار صفحه تغییر کرده باشد)."
+                .to_string()
+        };
         eprintln!("[AmoDL] Error: {msg}");
         progress
             .send_error(
@@ -5956,6 +6424,30 @@ async fn run_pipeline(
     }
 }
 
+fn callback_marker_path_in(dir: &Path, job_id: i64) -> Option<PathBuf> {
+    if job_id <= 0 {
+        return None;
+    }
+    Some(dir.join(format!("amodl_cb_sent_{job_id}.marker")))
+}
+
+fn write_callback_marker_in(dir: &Path, job_id: i64) -> Option<PathBuf> {
+    let path = callback_marker_path_in(dir, job_id)?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&path, b"sent\n").ok()?;
+    Some(path)
+}
+
+fn write_callback_marker(job_id: i64) {
+    let dir = std::env::var_os("AMODL_CALLBACK_MARKER_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = write_callback_marker_in(&dir, job_id);
+}
+
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
@@ -6053,7 +6545,7 @@ async fn main() {
             })
         };
 
-        if let Err(cb_err) = client
+        match client
             .post(&args.callback_url)
             .header("X-Callback-Secret", &args.bot_token)
             .header("Authorization", format!("Bearer {}", args.bot_token))
@@ -6062,7 +6554,15 @@ async fn main() {
             .send()
             .await
         {
-            eprintln!("Callback send error: {cb_err}");
+            Ok(res) if res.status().is_success() => {
+                write_callback_marker(numeric_job_id);
+            }
+            Ok(res) => {
+                eprintln!("Callback HTTP error: {}", res.status());
+            }
+            Err(cb_err) => {
+                eprintln!("Callback send error: {cb_err}");
+            }
         }
     }
 
@@ -7543,5 +8043,307 @@ mod tests {
         let manual_rows = kb_manual["inline_keyboard"].as_array().unwrap();
         assert_eq!(manual_rows.len(), 2);
         assert_eq!(manual_rows[0][0]["url"], "https://gofile.io/d/abc");
+    }
+
+    #[test]
+    fn test_godamh_meta_decryption_and_cdn() {
+        assert!(is_godamh_host("godamh.com"));
+        assert!(is_godamh_host("www.godamh.com"));
+        assert!(!is_godamh_host("baozimh.org"));
+
+        let html = r#"
+            <div id="chapterContent"
+                 data-ms="29298"
+                 data-cs="1385944"
+                 data-mid="29298"
+                 data-api-host="https://v2.apikk.top/">
+            </div>
+        "#;
+        assert_eq!(
+            parse_godamh_chapter_meta(html),
+            Some((
+                "29298".to_string(),
+                "1385944".to_string(),
+                "https://v2.apikk.top".to_string()
+            ))
+        );
+
+        let html_ms_fallback = r#"<div data-ms="77" data-cs="999"></div>"#;
+        assert_eq!(
+            parse_godamh_chapter_meta(html_ms_fallback),
+            Some((
+                "77".to_string(),
+                "999".to_string(),
+                "https://v2.apikk.top".to_string()
+            ))
+        );
+
+        // Build a valid J7r...nQ encrypted payload matching chapter-decoder.js / baozi.rs
+        let items_json = r#"[{"url":"/hp/test/1.webp","order":2},{"url":"/hp/test/0.webp","order":1}]"#;
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let b64 = STANDARD.encode(items_json.as_bytes()).trim_end_matches('=').to_string();
+        const SRC: &[u8] = b"_-9876543210abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        const DST: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut rev_lut = [b'?'; 256];
+        for (&s, &d) in SRC.iter().zip(DST.iter()) {
+            rev_lut[d as usize] = s;
+        }
+        let mut payload = Vec::with_capacity(b64.len());
+        for (idx, chunk) in b64.as_bytes().chunks(7).enumerate() {
+            if idx % 2 == 1 {
+                for &b in chunk.iter().rev() {
+                    payload.push(rev_lut[b as usize]);
+                }
+            } else {
+                for &b in chunk.iter() {
+                    payload.push(rev_lut[b as usize]);
+                }
+            }
+        }
+        let payload_str = String::from_utf8(payload).unwrap();
+        let n = payload_str.len();
+        let chunk_count = n / 3;
+        let pos_kd = (n + 1) / 3;
+        let part_c = &payload_str[..chunk_count];
+        let part_a = &payload_str[chunk_count..chunk_count + pos_kd];
+        let part_b = &payload_str[chunk_count + pos_kd..];
+        let enc = format!("J7r{part_a}kD{part_b}W4s{part_c}nQ");
+
+        let api_json = json!({
+            "status": true,
+            "data": {
+                "info": {
+                    "images": {
+                        "line": 2,
+                        "images": enc
+                    }
+                }
+            }
+        });
+        let (urls, line) = parse_godamh_getinfo_json(&api_json).unwrap();
+        assert_eq!(line, Some(2));
+        assert_eq!(urls, vec!["/hp/test/0.webp", "/hp/test/1.webp"]);
+
+        // Rejects non-ASCII without panicking
+        let hostile = format!("J7r{}nQ", "é".repeat(40));
+        assert_eq!(decode_godamh_images_encrypted(&hostile), None);
+
+        // Plain array fallback
+        let plain_json = json!({
+            "data": {
+                "info": {
+                    "images": {
+                        "line": 1,
+                        "images": [
+                            {"url": "/hp/a/2.webp", "order": 2},
+                            {"url": "/hp/a/1.webp", "order": 1}
+                        ]
+                    }
+                }
+            }
+        });
+        let (plain_urls, plain_line) = parse_godamh_getinfo_json(&plain_json).unwrap();
+        assert_eq!(plain_line, Some(1));
+        assert_eq!(plain_urls, vec!["/hp/a/1.webp", "/hp/a/2.webp"]);
+
+        assert_eq!(godamh_cdn_candidates(Some(2))[0], "https://c-nd2-1.6wm.top");
+        assert_eq!(godamh_cdn_candidates(Some(1))[0], "https://c-nd3-1.6wm.top");
+        assert_eq!(
+            effective_image_referer("https://c-nd2-1.6wm.top/hp/a/1.webp", "https://example.com/"),
+            "https://godamh.com/"
+        );
+    }
+
+    #[test]
+    fn test_flamecomics_page_extraction() {
+        assert!(is_flamecomics_host("flamecomics.xyz"));
+        assert!(is_flamecomics_host("www.flamecomics.xyz"));
+        assert!(!is_flamecomics_host("example.com"));
+
+        let html_imgs = r#"
+            <html><body>
+                <img src="https://cdn.flamecomics.xyz/uploads/images/series/83/thumbnail.png?1770648760" />
+                <img src="https://cdn.flamecomics.xyz/uploads/images/series/83/cb828c9c476cc72d/TNE-182-00.jpg?1796654848" />
+                <img src="https://cdn.flamecomics.xyz/uploads/images/series/83/cb828c9c476cc72d/TNE-182-01.jpg?1796654848" />
+            </body></html>
+        "#;
+        let pages = parse_flamecomics_pages_from_html(
+            html_imgs,
+            "https://flamecomics.xyz/series/83/cb828c9c476cc72d",
+        );
+        assert_eq!(
+            pages,
+            vec![
+                PageItem::Single("https://cdn.flamecomics.xyz/uploads/images/series/83/cb828c9c476cc72d/TNE-182-00.jpg?1796654848".to_string()),
+                PageItem::Single("https://cdn.flamecomics.xyz/uploads/images/series/83/cb828c9c476cc72d/TNE-182-01.jpg?1796654848".to_string()),
+            ]
+        );
+
+        // Also ensure extract_valir_or_rsc_pages does not strip CDN hosts from absolute series URLs
+        let rsc_pages = extract_valir_or_rsc_pages(
+            html_imgs,
+            "https://flamecomics.xyz/series/83/cb828c9c476cc72d",
+        );
+        assert_eq!(
+            rsc_pages,
+            vec![
+                "https://cdn.flamecomics.xyz/uploads/images/series/83/cb828c9c476cc72d/TNE-182-00.jpg?1796654848",
+                "https://cdn.flamecomics.xyz/uploads/images/series/83/cb828c9c476cc72d/TNE-182-01.jpg?1796654848",
+            ]
+        );
+
+        // __NEXT_DATA__ fallback when <img> tags are absent
+        let html_next = r#"
+            <html><head>
+            <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{"chapter":{"series_id":83,"token":"cb828c9c476cc72d","images":{"10":{"name":"TNE-182-10.jpg"},"0":{"name":"TNE-182-00.jpg"},"2":{"name":"TNE-182-02.jpg"}}}}}}
+            </script>
+            </head><body></body></html>
+        "#;
+        let next_pages = parse_flamecomics_pages_from_html(
+            html_next,
+            "https://flamecomics.xyz/series/83/cb828c9c476cc72d",
+        );
+        assert_eq!(
+            next_pages,
+            vec![
+                PageItem::Single("https://cdn.flamecomics.xyz/uploads/images/series/83/cb828c9c476cc72d/TNE-182-00.jpg".to_string()),
+                PageItem::Single("https://cdn.flamecomics.xyz/uploads/images/series/83/cb828c9c476cc72d/TNE-182-02.jpg".to_string()),
+                PageItem::Single("https://cdn.flamecomics.xyz/uploads/images/series/83/cb828c9c476cc72d/TNE-182-10.jpg".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_404_not_reported_as_cloudflare_and_callback_marker() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "<html><head><title>404 - Page Not Found</title></head><body>Not found</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = Client::new();
+        let mut url = format!("http://{addr}/series/83/chapter/182");
+        let fetch_res = fetch_html_resilient(&client, &mut url, "http://127.0.0.1/").await;
+        match &fetch_res {
+            Err(AppError::Other(msg)) => {
+                assert!(msg.contains("404"), "expected HTTP 404 in message, got {msg}");
+                assert!(
+                    !msg.contains("Cloudflare"),
+                    "must NOT misreport 404 as Cloudflare: {msg}"
+                );
+            }
+            other => panic!("expected AppError::Other with 404, got {other:?}"),
+        }
+
+        let extract_res = extract_html_pages(&client, url, None).await;
+        assert!(
+            matches!(&extract_res, Err(AppError::Other(msg)) if msg.contains("404") && !msg.contains("Cloudflare")),
+            "expected HTTP 404 from extract_html_pages, got {extract_res:?}"
+        );
+        server.abort();
+
+        assert_eq!(
+            split_status_marker("hello\n__AMODL_STATUS__:404\n"),
+            (Some(404), "hello".to_string())
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(callback_marker_path_in(tmp.path(), 0).is_none());
+        let marker = write_callback_marker_in(tmp.path(), 665).unwrap();
+        assert!(marker.exists());
+        assert_eq!(
+            marker.file_name().and_then(|n| n.to_str()),
+            Some("amodl_cb_sent_665.marker")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_godamh_and_flamecomics_live() {
+        let client = Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let godamh_pages = get_chapter_page_urls(
+            &client,
+            "https://godamh.com/manga/guizeguaitankaijuhuashenbidouzhanshen/2321426a3835632b2312199_132",
+            tmp.path(),
+        )
+        .await
+        .expect("godamh live chapter should resolve");
+        assert!(
+            godamh_pages.len() >= 10,
+            "expected >= 10 pages from godamh, got {}",
+            godamh_pages.len()
+        );
+        let PageItem::Single(first_goda) = &godamh_pages[0] else {
+            panic!("expected Single page from godamh");
+        };
+        assert!(first_goda.contains("6wm.top"), "unexpected godamh CDN: {first_goda}");
+        let goda_img_res = client
+            .get(first_goda)
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", "https://godamh.com/")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(goda_img_res.status().as_u16(), 200);
+
+        let flame_pages = get_chapter_page_urls(
+            &client,
+            "https://flamecomics.xyz/series/83/cb828c9c476cc72d",
+            tmp.path(),
+        )
+        .await
+        .expect("flamecomics live chapter should resolve");
+        assert_eq!(flame_pages.len(), 16);
+        let PageItem::Single(first_flame) = &flame_pages[0] else {
+            panic!("expected Single page from flamecomics");
+        };
+        assert!(first_flame.starts_with("https://cdn.flamecomics.xyz/"));
+        let flame_img_res = client
+            .get(first_flame)
+            .header("User-Agent", USER_AGENT)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(flame_img_res.status().as_u16(), 200);
+
+        let flame_404 = get_chapter_page_urls(
+            &client,
+            "https://flamecomics.xyz/series/83/chapter/182",
+            tmp.path(),
+        )
+        .await;
+        assert!(
+            matches!(&flame_404, Err(AppError::Other(m)) if m.contains("404") && !m.contains("Cloudflare")),
+            "expected 404 error for flamecomics /chapter/182, got {flame_404:?}"
+        );
+
+        let godamh_404 = get_chapter_page_urls(
+            &client,
+            "https://godamh.com/manga/guizeguaitankaijuhuashenbidouzhanshen/2321426a3835632b2312199_132/chapter-127",
+            tmp.path(),
+        )
+        .await;
+        assert!(
+            matches!(&godamh_404, Err(AppError::Other(m)) if m.contains("404") && !m.contains("Cloudflare")),
+            "expected 404 error for godamh /chapter-127, got {godamh_404:?}"
+        );
     }
 }
