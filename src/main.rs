@@ -4529,6 +4529,12 @@ async fn get_chapter_page_urls(
         return extract_ridibooks_pages(client, chapter_url).await;
     }
 
+    if host.contains("lolobun.com") && chapter_url.to_lowercase().contains("/cmtsu") {
+        return Err(AppError::Other(
+            "لینک ارسال‌شده مربوط به بخش نظرات LoLoBun است نه صفحه چپتر.".to_string(),
+        ));
+    }
+
     if host == "reimanga.net" || host.ends_with(".reimanga.net") {
         return extract_reimanga_pages(client, chapter_url).await;
     }
