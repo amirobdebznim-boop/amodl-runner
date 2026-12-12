@@ -1832,6 +1832,103 @@ async fn extract_vortex_pages(client: &Client, chapter_url: &str) -> Result<Vec<
     Ok(urls)
 }
 
+fn is_asura_chapter_locked(chap: &Value) -> bool {
+    if chap.get("is_premium").and_then(|v| v.as_bool()) != Some(true) {
+        return false;
+    }
+    if let Some(until) = chap
+        .get("early_access_until")
+        .or_else(|| chap.get("unlock_at"))
+        .and_then(|v| v.as_str())
+    {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(until) {
+            return dt.with_timezone(&Utc) > Utc::now();
+        }
+    }
+    true
+}
+
+fn asura_locked_error(chap: &Value) -> AppError {
+    let until_str = chap
+        .get("early_access_until")
+        .or_else(|| chap.get("unlock_at"))
+        .and_then(|v| v.as_str())
+        .map(|u| format!(" (زمان آزادسازی: {u})"))
+        .unwrap_or_default();
+    AppError::ChapterLocked(format!(
+        "این چپتر در Asura Scans پولی (Early Access) است و هنوز رایگان نشده است{until_str}."
+    ))
+}
+
+fn extract_asura_pages_from_chap(chap: &Value) -> Vec<PageItem> {
+    let mut pages = Vec::new();
+    if let Some(raw_pages) = chap.get("pages").and_then(|v| v.as_array()) {
+        for p in raw_pages {
+            if let Some(u) = p.get("url").and_then(|v| v.as_str()) {
+                pages.push(PageItem::Single(u.trim().to_string()));
+            } else if let Some(u) = p.as_str() {
+                pages.push(PageItem::Single(u.trim().to_string()));
+            }
+        }
+    }
+    pages
+}
+
+async fn fetch_asura_chapter_pages(client: &Client, api_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let Ok(res) = client
+        .get(api_url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+    else {
+        return Ok(vec![]);
+    };
+    if !res.status().is_success() {
+        return Ok(vec![]);
+    }
+    let Ok(data) = res.json::<Value>().await else {
+        return Ok(vec![]);
+    };
+    let Some(chap) = data.pointer("/data/chapter") else {
+        return Ok(vec![]);
+    };
+    if is_asura_chapter_locked(chap) {
+        return Err(asura_locked_error(chap));
+    }
+    let pages = extract_asura_pages_from_chap(chap);
+    if !pages.is_empty() {
+        return Ok(pages);
+    }
+
+    // CDN caches /chapters/{id} for 10m; if early_access_until passed but stale response had is_premium=true and empty pages, bust cache once.
+    if chap.get("is_premium").and_then(|v| v.as_bool()) == Some(true) {
+        let busted = format!("{api_url}?_cb={}", Utc::now().timestamp_millis());
+        if let Ok(b_res) = client
+            .get(&busted)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-cache")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            if b_res.status().is_success() {
+                if let Ok(b_data) = b_res.json::<Value>().await {
+                    if let Some(b_chap) = b_data.pointer("/data/chapter") {
+                        if is_asura_chapter_locked(b_chap) {
+                            return Err(asura_locked_error(b_chap));
+                        }
+                        return Ok(extract_asura_pages_from_chap(b_chap));
+                    }
+                }
+            }
+        }
+    }
+    Ok(vec![])
+}
+
 async fn extract_asura_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
     let Ok(parsed) = Url::parse(chapter_url) else {
         return Ok(vec![]);
@@ -1887,45 +1984,9 @@ async fn extract_asura_pages(client: &Client, chapter_url: &str) -> Result<Vec<P
 
     for s_try in &slugs_to_try {
         let api_url = format!("https://api.asurascans.com/api/series/{s_try}/chapters/{ch_num}");
-        let Ok(res) = client
-            .get(&api_url)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        else {
-            continue;
-        };
-
-        if res.status().is_success() {
-            if let Ok(data) = res.json::<Value>().await {
-                if let Some(chap) = data.pointer("/data/chapter") {
-                    if chap.get("is_premium").and_then(|v| v.as_bool()) == Some(true) {
-                        let until_str = chap
-                            .get("early_access_until")
-                            .and_then(|v| v.as_str())
-                            .map(|u| format!(" (زمان آزادسازی: {u})"))
-                            .unwrap_or_default();
-                        return Err(AppError::ChapterLocked(format!(
-                            "این چپتر در Asura Scans پولی (Early Access) است و هنوز رایگان نشده است{until_str}."
-                        )));
-                    }
-                    if let Some(raw_pages) = chap.get("pages").and_then(|v| v.as_array()) {
-                        let mut pages = Vec::new();
-                        for p in raw_pages {
-                            if let Some(u) = p.get("url").and_then(|v| v.as_str()) {
-                                pages.push(PageItem::Single(u.trim().to_string()));
-                            } else if let Some(u) = p.as_str() {
-                                pages.push(PageItem::Single(u.trim().to_string()));
-                            }
-                        }
-                        if !pages.is_empty() {
-                            return Ok(pages);
-                        }
-                    }
-                }
-            }
+        let pages = fetch_asura_chapter_pages(client, &api_url).await?;
+        if !pages.is_empty() {
+            return Ok(pages);
         }
     }
 
@@ -1952,43 +2013,14 @@ async fn extract_asura_pages(client: &Client, chapter_url: &str) -> Result<Vec<P
                         let matches_slug = c.get("slug").and_then(|v| v.as_str()) == Some(&ch_num)
                             || c.get("slug").and_then(|v| v.as_str()) == Some(&format!("chapter-{ch_num}"));
                         if matches_num || matches_slug {
-                            if c.get("is_premium").and_then(|v| v.as_bool()) == Some(true) {
-                                let until_str = c
-                                    .get("early_access_until")
-                                    .and_then(|v| v.as_str())
-                                    .map(|u| format!(" (زمان آزادسازی: {u})"))
-                                    .unwrap_or_default();
-                                return Err(AppError::ChapterLocked(format!(
-                                    "این چپتر در Asura Scans پولی (Early Access) است و هنوز رایگان نشده است{until_str}."
-                                )));
+                            if is_asura_chapter_locked(c) {
+                                return Err(asura_locked_error(c));
                             }
                             if let Some(chap_id) = c.get("id").and_then(|v| v.as_i64()) {
                                 let c_url = format!("https://api.asurascans.com/api/series/{s_try}/chapters/{chap_id}");
-                                if let Ok(c_res) = client
-                                    .get(&c_url)
-                                    .header("User-Agent", USER_AGENT)
-                                    .header("Accept", "application/json")
-                                    .timeout(Duration::from_secs(15))
-                                    .send()
-                                    .await
-                                {
-                                    if c_res.status().is_success() {
-                                        if let Ok(c_data) = c_res.json::<Value>().await {
-                                            if let Some(raw_pages) = c_data.pointer("/data/chapter/pages").and_then(|v| v.as_array()) {
-                                                let mut pages = Vec::new();
-                                                for p in raw_pages {
-                                                    if let Some(u) = p.get("url").and_then(|v| v.as_str()) {
-                                                        pages.push(PageItem::Single(u.trim().to_string()));
-                                                    } else if let Some(u) = p.as_str() {
-                                                        pages.push(PageItem::Single(u.trim().to_string()));
-                                                    }
-                                                }
-                                                if !pages.is_empty() {
-                                                    return Ok(pages);
-                                                }
-                                            }
-                                        }
-                                    }
+                                let pages = fetch_asura_chapter_pages(client, &c_url).await?;
+                                if !pages.is_empty() {
+                                    return Ok(pages);
                                 }
                             }
                         }
@@ -8353,5 +8385,22 @@ mod tests {
             matches!(&godamh_404, Err(AppError::Other(m)) if m.contains("404") && !m.contains("Cloudflare")),
             "expected 404 error for godamh /chapter-127, got {godamh_404:?}"
         );
+    }
+
+    #[test]
+    fn test_asura_early_access_unlock_check() {
+        let future = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let past = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+
+        assert!(!is_asura_chapter_locked(&serde_json::json!({ "is_premium": false })));
+        assert!(is_asura_chapter_locked(&serde_json::json!({ "is_premium": true })));
+        assert!(is_asura_chapter_locked(&serde_json::json!({
+            "is_premium": true,
+            "early_access_until": future
+        })));
+        assert!(!is_asura_chapter_locked(&serde_json::json!({
+            "is_premium": true,
+            "early_access_until": past
+        })));
     }
 }
