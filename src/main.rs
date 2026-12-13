@@ -204,10 +204,27 @@ struct Args {
     resolve_manga: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct FragmentPart {
+    url: String,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct FragmentLayout {
+    w: u32,
+    h: u32,
+    parts: Vec<FragmentPart>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum PageItem {
     Single(String),
     Strips(Vec<String>),
+    Fragments(FragmentLayout),
 }
 
 #[derive(Debug)]
@@ -1513,11 +1530,29 @@ async fn fetch_html_resilient(
     Ok(html_text)
 }
 
+fn ensure_not_noveldex_novel_url(chapter_url: &str) -> Result<(), AppError> {
+    let host_lower = Url::parse(chapter_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+        .unwrap_or_default();
+    if host_lower.contains("noveldex.")
+        && chapter_url.to_ascii_lowercase().contains("/series/novel/")
+    {
+        return Err(AppError::Other(
+            "لینک رمان (Novel) پشتیبانی نمی‌شود؛ فقط بخش کمیک/مانهوای NovelDex قابل دانلود است."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn extract_html_pages(
     client: &Client,
     mut chapter_url: String,
     manifest: Option<&Value>,
 ) -> Result<Vec<PageItem>, AppError> {
+    ensure_not_noveldex_novel_url(&chapter_url)?;
+
     if let Some(m) = manifest {
         if m.pointer("/config/pagesApi").is_some() {
             let api_pages = extract_pages_api(client, &chapter_url, m).await?;
@@ -1529,6 +1564,7 @@ async fn extract_html_pages(
 
     let referer = chapter_url.clone();
     let html_text = fetch_html_resilient(client, &mut chapter_url, &referer).await?;
+    ensure_not_noveldex_novel_url(&chapter_url)?;
     let host_lower = Url::parse(&chapter_url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
@@ -1559,6 +1595,10 @@ async fn extract_html_pages(
     let cw_pages = extract_cw_pages(&html_text);
     if !cw_pages.is_empty() {
         return Ok(cw_pages.into_iter().map(PageItem::Single).collect());
+    }
+
+    if let Some(vt_pages) = extract_vinetheme_pages(client, &chapter_url, &html_text).await? {
+        return Ok(vt_pages);
     }
 
     let rsc_pages = extract_valir_or_rsc_pages(&html_text, &chapter_url);
@@ -2609,6 +2649,593 @@ fn decrypt_mangahub_pages_json(
     String::from_utf8(plain).map_err(|e| AppError::Other(format!("MangaHub UTF-8 error: {e}")))
 }
 
+const VINETHEME_FRAG_PREFIX: &str = "amodl-frag=";
+const VINETHEME_MAX_PIXELS: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, serde::Deserialize)]
+struct VineThemeFragmentRect {
+    idx: usize,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct VineThemeFragmentMapPayload {
+    w: u32,
+    h: u32,
+    fragments: Vec<VineThemeFragmentRect>,
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() + 8) % 64 != 0 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, slot) in w[..16].iter_mut().enumerate() {
+            let b = i * 4;
+            *slot = u32::from_be_bytes([chunk[b], chunk[b + 1], chunk[b + 2], chunk[b + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut k_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        k_block[..32].copy_from_slice(&sha256_bytes(key));
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Vec::with_capacity(BLOCK + data.len());
+    let mut outer = Vec::with_capacity(BLOCK + 32);
+    for kb in &k_block {
+        inner.push(kb ^ 0x36);
+        outer.push(kb ^ 0x5c);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha256_bytes(&inner);
+    outer.extend_from_slice(&inner_hash);
+    sha256_bytes(&outer)
+}
+
+fn decode_b64_any(raw: &str) -> Result<Vec<u8>, String> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine as _;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty base64".into());
+    }
+    STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .map_err(|e| format!("base64 decode error: {e}"))
+}
+
+fn vinetheme_decrypt_fragment_map(
+    master_key: &[u8],
+    page_id: &str,
+    iv_b64: &str,
+    map_b64: &str,
+) -> Result<String, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    if master_key.is_empty() || page_id.is_empty() {
+        return Err("missing master key or page id".into());
+    }
+    let iv = decode_b64_any(iv_b64)?;
+    let ct = decode_b64_any(map_b64)?;
+    if iv.len() != 12 {
+        return Err(format!("invalid fragmentMapIv length {}", iv.len()));
+    }
+    let page_key = hmac_sha256(master_key, page_id.as_bytes());
+    let cipher = Aes256Gcm::new_from_slice(&page_key)
+        .map_err(|e| format!("AES-GCM key error: {e}"))?;
+    let pt = cipher
+        .decrypt(Nonce::from_slice(&iv), ct.as_ref())
+        .map_err(|e| format!("fragmentMap decrypt error: {e}"))?;
+    String::from_utf8(pt).map_err(|e| format!("fragmentMap UTF-8 error: {e}"))
+}
+
+fn decode_fragment_url(raw_url: &str) -> Option<FragmentLayout> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    let parsed = Url::parse(raw_url).ok()?;
+    let frag = parsed.fragment()?;
+    let encoded = frag.strip_prefix(VINETHEME_FRAG_PREFIX)?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    let layout: FragmentLayout = serde_json::from_slice(&bytes).ok()?;
+    if layout.w == 0 || layout.h == 0 || layout.parts.is_empty() {
+        return None;
+    }
+    Some(layout)
+}
+
+fn assemble_fragments(layout: &FragmentLayout, parts: &[Vec<u8>]) -> Option<Vec<u8>> {
+    use image::imageops::{self, FilterType};
+    use image::{DynamicImage, ImageFormat, Limits, RgbaImage};
+
+    if layout.parts.is_empty() || layout.parts.len() != parts.len() || layout.w == 0 || layout.h == 0 {
+        return None;
+    }
+    if (layout.w as u64).saturating_mul(layout.h as u64) > VINETHEME_MAX_PIXELS * 8 {
+        return None;
+    }
+
+    let mut canvas = RgbaImage::new(layout.w, layout.h);
+    for (spec, raw) in layout.parts.iter().zip(parts) {
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(512 * 1024 * 1024);
+        let mut reader = image::ImageReader::new(Cursor::new(raw))
+            .with_guessed_format()
+            .ok()?;
+        reader.limits(limits);
+        let img = reader.decode().ok()?;
+        if (img.width() as u64).saturating_mul(img.height() as u64) > VINETHEME_MAX_PIXELS {
+            return None;
+        }
+        let decoded = img.into_rgba8();
+        let target_w = spec.w.saturating_add(1).min(layout.w.saturating_add(1)).max(1);
+        let target_h = spec.h.saturating_add(1).min(layout.h.saturating_add(1)).max(1);
+        if (target_w as u64).saturating_mul(target_h as u64) > VINETHEME_MAX_PIXELS {
+            return None;
+        }
+        if decoded.dimensions() == (target_w, target_h) {
+            imageops::overlay(&mut canvas, &decoded, i64::from(spec.x), i64::from(spec.y));
+        } else {
+            let resized = imageops::resize(&decoded, target_w, target_h, FilterType::Triangle);
+            imageops::overlay(&mut canvas, &resized, i64::from(spec.x), i64::from(spec.y));
+        }
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(canvas)
+        .write_to(&mut out, ImageFormat::Png)
+        .ok()?;
+    Some(out.into_inner())
+}
+
+fn rsc_unescape_runner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('/') => out.push('/'),
+                Some('b') => out.push('\u{0008}'),
+                Some('f') => out.push('\u{000C}'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() != 4 {
+                        continue;
+                    }
+                    if let Ok(n) = u32::from_str_radix(&hex, 16) {
+                        if (0xD800..=0xDBFF).contains(&n) {
+                            let mut clone = chars.clone();
+                            if clone.next() == Some('\\') && clone.next() == Some('u') {
+                                let low_hex: String = clone.by_ref().take(4).collect();
+                                if low_hex.len() == 4 {
+                                    if let Ok(low) = u32::from_str_radix(&low_hex, 16) {
+                                        if (0xDC00..=0xDFFF).contains(&low) {
+                                            chars.next();
+                                            chars.next();
+                                            for _ in 0..4 {
+                                                chars.next();
+                                            }
+                                            let combined =
+                                                0x10000 + ((n - 0xD800) << 10) + (low - 0xDC00);
+                                            if let Some(ch) = char::from_u32(combined) {
+                                                out.push(ch);
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(ch) = char::from_u32(n) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn extract_balanced_json_at_runner(
+    body: &str,
+    from: usize,
+    open_b: u8,
+    close_b: u8,
+    escaped_rsc: bool,
+) -> Option<Value> {
+    let bytes = body.as_bytes();
+    if bytes.get(from).copied() != Some(open_b) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut i = from;
+    let mut end = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                if escaped_rsc {
+                    let mut k = 0usize;
+                    while i + k < bytes.len() && bytes[i + k] == b'\\' {
+                        k += 1;
+                    }
+                    if i + k < bytes.len() && bytes[i + k] == b'"' {
+                        if (k - 1).is_multiple_of(4) {
+                            in_str = false;
+                        }
+                        i += k + 1;
+                        continue;
+                    }
+                    i += k;
+                    continue;
+                } else {
+                    i += 2;
+                    continue;
+                }
+            } else if !escaped_rsc && b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if escaped_rsc && b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            in_str = true;
+            i += 2;
+            continue;
+        }
+        if !escaped_rsc && b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+
+        if b == open_b {
+            depth += 1;
+        } else if b == close_b {
+            depth -= 1;
+            if depth == 0 {
+                end = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    let end_idx = end?;
+    if depth != 0 {
+        return None;
+    }
+    let raw = &body[from..=end_idx];
+    if escaped_rsc {
+        serde_json::from_str(&rsc_unescape_runner(raw)).ok()
+    } else {
+        serde_json::from_str(raw).ok()
+    }
+}
+
+fn extract_vinetheme_chapter_rsc(body: &str) -> Option<(Option<String>, Vec<Value>)> {
+    for (needle, escaped) in [(r#"\"chapter\":{"#, true), (r#""chapter":{"#, false)] {
+        let mut start = 0usize;
+        while let Some(rel) = body[start..].find(needle) {
+            let from = start + rel + needle.len() - 1;
+            if let Some(obj) = extract_balanced_json_at_runner(body, from, b'{', b'}', escaped) {
+                if let Some(pages) = obj.get("pages").and_then(|v| v.as_array()) {
+                    if !pages.is_empty() {
+                        let chapter_id = obj
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        return Some((chapter_id, pages.clone()));
+                    }
+                }
+            }
+            start += rel + needle.len();
+        }
+    }
+    None
+}
+
+fn build_vinetheme_page_items(
+    items: &[Value],
+    chapter_url: &str,
+    master_key: Option<&[u8]>,
+) -> Result<Vec<PageItem>, AppError> {
+    let mut out = Vec::with_capacity(items.len());
+    for p in items {
+        if let Some(frag_map_b64) = p
+            .get("fragmentMap")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let key = master_key.ok_or_else(|| {
+                AppError::Other("VineTheme fragment master key missing".to_string())
+            })?;
+            let page_id = p
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::Other("VineTheme fragmented page missing id".into()))?;
+            let iv_b64 = p
+                .get("fragmentMapIv")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppError::Other("VineTheme fragmented page missing fragmentMapIv".into())
+                })?;
+
+            let decrypted = vinetheme_decrypt_fragment_map(key, page_id, iv_b64, frag_map_b64)
+                .map_err(AppError::Other)?;
+            let map: VineThemeFragmentMapPayload = serde_json::from_str(&decrypted)
+                .map_err(|e| AppError::Other(format!("fragmentMap JSON invalid: {e}")))?;
+            if map.w == 0 || map.h == 0 || map.fragments.is_empty() {
+                return Err(AppError::Other("fragmentMap geometry invalid".into()));
+            }
+
+            let mut url_by_idx = HashMap::new();
+            if let Some(frags) = p.get("fragments").and_then(|v| v.as_array()) {
+                for f in frags {
+                    if let (Some(idx), Some(raw_url)) = (
+                        f.get("fragmentIndex").and_then(|v| v.as_u64()),
+                        f.get("imageUrl").and_then(|v| v.as_str()),
+                    ) {
+                        let resolved = resolve_url(chapter_url, raw_url.trim());
+                        if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                            url_by_idx.insert(idx as usize, resolved);
+                        }
+                    }
+                }
+            }
+
+            let mut parts = Vec::with_capacity(map.fragments.len());
+            for rect in map.fragments {
+                let part_url = url_by_idx.get(&rect.idx).cloned().ok_or_else(|| {
+                    AppError::Other(format!("fragment index {} missing imageUrl", rect.idx))
+                })?;
+                parts.push(FragmentPart {
+                    url: part_url,
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                });
+            }
+            out.push(PageItem::Fragments(FragmentLayout {
+                w: map.w,
+                h: map.h,
+                parts,
+            }));
+            continue;
+        }
+
+        if let Some(raw_url) = p
+            .get("imageUrl")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let resolved = resolve_url(chapter_url, raw_url);
+            if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                out.push(PageItem::Single(resolved));
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn fetch_vinetheme_master_key(
+    client: &Client,
+    chapter_url: &str,
+    chapter_id: &str,
+) -> Result<Vec<u8>, AppError> {
+    let parsed = Url::parse(chapter_url)
+        .map_err(|e| AppError::Other(format!("Invalid VineTheme chapter URL: {e}")))?;
+    let origin = parsed.origin().ascii_serialization();
+    let key_url = format!("{origin}/api/fragments/{chapter_id}/key");
+
+    let mut blocked_by_cf = false;
+    if let Ok(res) = client
+        .get(&key_url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .header("Referer", chapter_url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+    {
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap_or_default();
+        if status == 200 {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if let Some(k) = val.get("key").and_then(|v| v.as_str()) {
+                    return decode_b64_any(k).map_err(AppError::Other);
+                }
+            }
+        } else if (status == 403 || status == 503) && is_cloudflare_challenge(&text) {
+            blocked_by_cf = true;
+        }
+    }
+
+    if let Some(raw) = get_json_via_cffi(&key_url, &origin, chapter_url).await {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(k) = val.get("key").and_then(|v| v.as_str()) {
+                return decode_b64_any(k).map_err(AppError::Other);
+            }
+        }
+        if is_cloudflare_challenge(&raw) {
+            blocked_by_cf = true;
+        }
+    }
+
+    if blocked_by_cf {
+        return Err(AppError::CloudflareBlocked(
+            "آی‌پی سرور توسط فایروال ضدربات هنگام دریافت کلید تصاویر مسدود شده است.".to_string(),
+        ));
+    }
+    Err(AppError::Other("دریافت کلید fragmentMap از سرور ناموفق بود.".to_string()))
+}
+
+async fn extract_vinetheme_pages(
+    client: &Client,
+    chapter_url: &str,
+    html_text: &str,
+) -> Result<Option<Vec<PageItem>>, AppError> {
+    let Some((chapter_id_opt, items)) = extract_vinetheme_chapter_rsc(html_text) else {
+        return Ok(None);
+    };
+
+    let has_fragments = items.iter().any(|p| {
+        p.get("fragmentMap")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+
+    if !has_fragments {
+        let host = Url::parse(chapter_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+            .unwrap_or_default();
+        let is_vinetheme_host = ["noveldex.", "valirscans.", "kaynscans.", "elftoon.", "vinetheme"]
+            .iter()
+            .any(|p| host.contains(p));
+        if !is_vinetheme_host {
+            return Ok(None);
+        }
+        let pages = build_vinetheme_page_items(&items, chapter_url, None)?;
+        return Ok((!pages.is_empty()).then_some(pages));
+    }
+
+    let chapter_id = chapter_id_opt
+        .ok_or_else(|| AppError::Other("chapter id missing for fragmented VineTheme page".into()))?;
+    let master_key = fetch_vinetheme_master_key(client, chapter_url, &chapter_id).await?;
+    let pages = build_vinetheme_page_items(&items, chapter_url, Some(&master_key))?;
+    if pages.is_empty() {
+        return Err(AppError::Other("No fragmented pages extracted".into()));
+    }
+    Ok(Some(pages))
+}
+
+async fn fetch_bytes_via_cffi(url: &str, referer: &str) -> Option<Vec<u8>> {
+    let py_code = r#"
+import sys, site, importlib
+try:
+    import curl_cffi
+except ImportError:
+    import subprocess
+    subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", "--break-system-packages", "curl_cffi"], check=True)
+    u = site.getusersitepackages()
+    if u not in sys.path:
+        sys.path.insert(0, u)
+    importlib.invalidate_caches()
+from curl_cffi import requests
+target_url, referer = sys.argv[1], sys.argv[2]
+try:
+    headers = {"Accept": "image/avif,image/webp,image/*,*/*;q=0.8"}
+    if referer:
+        headers["Referer"] = referer
+    r = requests.get(target_url, headers=headers, impersonate="chrome124", timeout=20)
+    if r.status_code == 200 and len(r.content) >= 32:
+        sys.stdout.buffer.write(r.content)
+except Exception as e:
+    sys.stderr.write(f"[AmoDL] bytes cffi error: {e}\n")
+"#;
+    let clean_referer = referer.split('#').next().unwrap_or(referer);
+    let out = Command::new("python3")
+        .args(["-c", py_code, url, clean_referer])
+        .output()
+        .await
+        .ok()?;
+    if out.status.success() && out.stdout.len() >= 32 {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
 async fn post_mangahub_graphql(
     client: &Client,
     query: &str,
@@ -2863,7 +3490,10 @@ async fn resolve_pages_via_worker(
     let res = client
         .post(&endpoint)
         .header("Authorization", format!("Bearer {bot_token}"))
-        .json(&serde_json::json!({ "url": chapter_url }))
+        .json(&serde_json::json!({
+            "url": chapter_url,
+            "supports_fragments": true
+        }))
         .timeout(Duration::from_secs(15))
         .send()
         .await
@@ -2876,7 +3506,14 @@ async fn resolve_pages_via_worker(
         .get("pages")?
         .as_array()?
         .iter()
-        .filter_map(|v| v.as_str().map(|s| PageItem::Single(s.to_string())))
+        .filter_map(|v| {
+            let s = v.as_str()?;
+            if let Some(layout) = decode_fragment_url(s) {
+                Some(PageItem::Fragments(layout))
+            } else {
+                Some(PageItem::Single(s.to_string()))
+            }
+        })
         .collect();
     if pages.is_empty() {
         None
@@ -5086,6 +5723,22 @@ async fn download_single_image(
                 .ok()??;
             let filepath = output_dir.join(format!("{index:04}.png"));
             fs::write(&filepath, stitched).ok()?;
+            Some(filepath)
+        }
+        PageItem::Fragments(layout) => {
+            let mut part_bytes = Vec::with_capacity(layout.parts.len());
+            for part in &layout.parts {
+                let bytes = match fetch_image_bytes_with_proxy(client, &part.url, referer, proxy).await {
+                    Some(b) => b,
+                    None => fetch_bytes_via_cffi(&part.url, referer).await?,
+                };
+                part_bytes.push(bytes);
+            }
+            let assembled = tokio::task::spawn_blocking(move || assemble_fragments(&layout, &part_bytes))
+                .await
+                .ok()??;
+            let filepath = output_dir.join(format!("{index:04}.png"));
+            fs::write(&filepath, assembled).ok()?;
             Some(filepath)
         }
         PageItem::Single(url) => {
@@ -8408,5 +9061,451 @@ mod tests {
             "is_premium": true,
             "early_access_until": past
         })));
+    }
+
+    #[test]
+    fn test_hmac_sha256_rfc4231_and_fragment_map_decrypt() {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let mac_hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            mac_hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        let master_key = [0x42u8; 32];
+        let page_id = "page-42";
+        let page_key = hmac_sha256(&master_key, page_id.as_bytes());
+        let iv = [0x11u8; 12];
+        let pt = r#"{"w":800,"h":1200,"fragments":[{"idx":0,"x":0,"y":0,"w":400,"h":1200},{"idx":1,"x":400,"y":0,"w":400,"h":1200}]}"#;
+        let cipher = Aes256Gcm::new_from_slice(&page_key).unwrap();
+        let ct = cipher.encrypt(Nonce::from_slice(&iv), pt.as_bytes()).unwrap();
+
+        let dec = vinetheme_decrypt_fragment_map(
+            &master_key,
+            page_id,
+            &STANDARD.encode(iv),
+            &STANDARD.encode(ct),
+        )
+        .expect("decrypt fragmentMap");
+        assert_eq!(dec, pt);
+    }
+
+    #[test]
+    fn test_decode_fragment_url_and_assemble_fragments() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
+
+        let layout = FragmentLayout {
+            w: 4,
+            h: 2,
+            parts: vec![
+                FragmentPart {
+                    url: "https://cdn.noveldex.io/f0.webp".into(),
+                    x: 0,
+                    y: 0,
+                    w: 2,
+                    h: 2,
+                },
+                FragmentPart {
+                    url: "https://cdn.noveldex.io/f1.webp".into(),
+                    x: 2,
+                    y: 0,
+                    w: 2,
+                    h: 2,
+                },
+            ],
+        };
+        let encoded_frag = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&layout).unwrap());
+        let frag_url = format!("https://cdn.noveldex.io/f0.webp#amodl-frag={encoded_frag}");
+        assert_eq!(decode_fragment_url(&frag_url), Some(layout.clone()));
+        assert_eq!(decode_fragment_url("https://cdn.noveldex.io/f0.webp"), None);
+
+        let mk_png = |rgba: [u8; 4]| -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(2, 2, Rgba(rgba)))
+                .write_to(&mut buf, ImageFormat::Png)
+                .unwrap();
+            buf.into_inner()
+        };
+        let left = mk_png([255, 0, 0, 255]);
+        let right = mk_png([0, 0, 255, 255]);
+        let assembled = assemble_fragments(&layout, &[left, right]).expect("assemble png");
+        let img = image::load_from_memory(&assembled).unwrap();
+        assert_eq!(img.dimensions(), (4, 2));
+        assert_eq!(img.get_pixel(0, 0), Rgba([255, 0, 0, 255]));
+        assert_eq!(img.get_pixel(3, 1), Rgba([0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn test_vinetheme_fragmented_chapter_rsc_parsing() {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+
+        let master_key = [0x33u8; 32];
+        let iv = [0x77u8; 12];
+        let page_key = hmac_sha256(&master_key, b"fp-1");
+        let pt = r#"{"w":600,"h":900,"fragments":[{"idx":1,"x":300,"y":0,"w":300,"h":900},{"idx":0,"x":0,"y":0,"w":300,"h":900}]}"#;
+        let cipher = Aes256Gcm::new_from_slice(&page_key).unwrap();
+        let ct = cipher.encrypt(Nonce::from_slice(&iv), pt.as_bytes()).unwrap();
+
+        let inner = serde_json::json!({
+            "chapter": {
+                "id": "ch-55",
+                "pages": [{
+                    "id": "fp-1",
+                    "imageUrl": null,
+                    "fragmentMap": STANDARD.encode(ct),
+                    "fragmentMapIv": STANDARD.encode(iv),
+                    "fragments": [
+                        { "fragmentIndex": 0, "imageUrl": "/uploads/55/0.webp" },
+                        { "fragmentIndex": 1, "imageUrl": "https://cdn.noveldex.io/55/1.webp" }
+                    ]
+                }]
+            }
+        });
+        let escaped = inner
+            .to_string()
+            .replace('\\', r#"\\"#)
+            .replace('"', r#"\""#);
+        let html = format!(r#"<script>self.__next_f.push([1,"{escaped}"])</script>"#);
+
+        let (cid, items) = extract_vinetheme_chapter_rsc(&html).expect("extract RSC chapter");
+        assert_eq!(cid.as_deref(), Some("ch-55"));
+        let pages = build_vinetheme_page_items(
+            &items,
+            "https://noveldex.io/series/comic/test/chapter/55",
+            Some(&master_key),
+        )
+        .expect("build pages");
+        assert_eq!(pages.len(), 1);
+        match &pages[0] {
+            PageItem::Fragments(l) => {
+                assert_eq!((l.w, l.h), (600, 900));
+                assert_eq!(l.parts[0].url, "https://cdn.noveldex.io/55/1.webp");
+                assert_eq!(l.parts[1].url, "https://noveldex.io/uploads/55/0.webp");
+            }
+            _ => panic!("expected Fragments"),
+        }
+
+        let plain_inner = serde_json::json!({
+            "chapter": {
+                "id": "ch-42",
+                "pages": [
+                    { "id": "p1", "imageUrl": "/uploads/42/1.webp" },
+                    { "id": "p2", "imageUrl": "https://cdn.noveldex.io/42/2.webp" }
+                ]
+            }
+        });
+        let plain_escaped = plain_inner.to_string().replace('\\', r#"\\"#).replace('"', r#"\""#);
+        let plain_html = format!(r#"<script>self.__next_f.push([1,"{plain_escaped}"])</script>"#);
+        let (_, plain_items) = extract_vinetheme_chapter_rsc(&plain_html).expect("plain RSC");
+        let plain_pages = build_vinetheme_page_items(
+            &plain_items,
+            "https://noveldex.io/series/comic/test/chapter/42",
+            None,
+        )
+        .expect("build plain pages");
+        assert_eq!(
+            plain_pages,
+            vec![
+                PageItem::Single("https://noveldex.io/uploads/42/1.webp".into()),
+                PageItem::Single("https://cdn.noveldex.io/42/2.webp".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_noveldex_e2e_direct_fragmented_download_and_assembly() {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mk_png = |w: u32, h: u32, rgba: [u8; 4]| -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(w, h, Rgba(rgba)))
+                .write_to(&mut buf, ImageFormat::Png)
+                .unwrap();
+            buf.into_inner()
+        };
+
+        let tile0 = mk_png(20, 20, [255, 0, 0, 255]);
+        let tile1 = mk_png(20, 20, [0, 0, 255, 255]);
+        let plain_img = mk_png(10, 10, [0, 255, 0, 255]);
+
+        let master_key = [0x5au8; 32];
+        let iv = [0x1bu8; 12];
+        let page_key = hmac_sha256(&master_key, b"fp-e2e");
+        let pt = r#"{"w":40,"h":20,"fragments":[{"idx":0,"x":0,"y":0,"w":20,"h":20},{"idx":1,"x":20,"y":0,"w":20,"h":20}]}"#;
+        let cipher = Aes256Gcm::new_from_slice(&page_key).unwrap();
+        let ct = cipher.encrypt(Nonce::from_slice(&iv), pt.as_bytes()).unwrap();
+
+        let rsc_inner = serde_json::json!({
+            "chapter": {
+                "id": "ch-e2e",
+                "pages": [
+                    {
+                        "id": "fp-e2e",
+                        "imageUrl": null,
+                        "fragmentMap": STANDARD.encode(ct),
+                        "fragmentMapIv": STANDARD.encode(iv),
+                        "fragments": [
+                            { "fragmentIndex": 0, "imageUrl": "/tiles/0.png" },
+                            { "fragmentIndex": 1, "imageUrl": "/tiles/1.png" }
+                        ]
+                    },
+                    { "id": "p-plain", "imageUrl": "/img/plain.png" }
+                ]
+            }
+        });
+        let escaped = rsc_inner
+            .to_string()
+            .replace('\\', r#"\\"#)
+            .replace('"', r#"\""#);
+        let html = format!(r#"<html><script>self.__next_f.push([1,"{escaped}"])</script></html>"#);
+        let key_json = serde_json::json!({ "key": STANDARD.encode(master_key) }).to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_key_referer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_key_ref_clone = Arc::clone(&saw_key_referer);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let html = html.clone();
+                let key_json = key_json.clone();
+                let tile0 = tile0.clone();
+                let tile1 = tile1.clone();
+                let plain_img = plain_img.clone();
+                let saw_key_ref_clone = Arc::clone(&saw_key_ref_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (ctype, body): (&str, Vec<u8>) = if path == "/series/comic/solo-test/chapter/1" {
+                        ("text/html; charset=utf-8", html.into_bytes())
+                    } else if path == "/api/fragments/ch-e2e/key" {
+                        if req.to_ascii_lowercase().contains("referer: http://") {
+                            saw_key_ref_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        ("application/json", key_json.into_bytes())
+                    } else if path == "/tiles/0.png" {
+                        ("image/png", tile0)
+                    } else if path == "/tiles/1.png" {
+                        ("image/png", tile1)
+                    } else if path == "/img/plain.png" {
+                        ("image/png", plain_img)
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let client = Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let chapter_url = format!("http://{addr}/series/comic/solo-test/chapter/1");
+
+        let pages = get_chapter_page_urls(&client, &chapter_url, tmp.path())
+            .await
+            .expect("direct mocked VineTheme chapter should resolve");
+        assert!(saw_key_referer.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(pages.len(), 2);
+        assert!(matches!(&pages[0], PageItem::Fragments(l) if l.w == 40 && l.h == 20));
+        assert!(matches!(&pages[1], PageItem::Single(u) if u.ends_with("/img/plain.png")));
+
+        let progress = Arc::new(TelegramProgress::new(
+            String::new(),
+            String::new(),
+            "",
+            "Solo Test".into(),
+            "Chapter 1".into(),
+            "cbz",
+            1,
+            "en",
+        ));
+        let mut files =
+            download_all_images(pages, &chapter_url, tmp.path(), progress, &client, None).await;
+        files.sort();
+        assert_eq!(files.len(), 2);
+
+        let img1 = image::open(&files[0]).expect("open assembled fragment page");
+        assert_eq!(img1.dimensions(), (40, 20));
+        assert_eq!(img1.get_pixel(5, 5), Rgba([255, 0, 0, 255]));
+        assert_eq!(img1.get_pixel(35, 15), Rgba([0, 0, 255, 255]));
+
+        let img2 = image::open(&files[1]).expect("open plain page");
+        assert_eq!(img2.dimensions(), (10, 10));
+        assert_eq!(img2.get_pixel(2, 2), Rgba([0, 255, 0, 255]));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_noveldex_e2e_worker_fallback_and_novel_rejection() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let client = Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let novel_err = get_chapter_page_urls(
+            &client,
+            "https://noveldex.io/series/novel/some-novel/chapter/1",
+            tmp.path(),
+        )
+        .await;
+        assert!(matches!(novel_err, Err(AppError::Other(_))));
+
+        let mk_png = |w: u32, h: u32, rgba: [u8; 4]| -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(w, h, Rgba(rgba)))
+                .write_to(&mut buf, ImageFormat::Png)
+                .unwrap();
+            buf.into_inner()
+        };
+        let t0 = mk_png(12, 12, [10, 200, 30, 255]);
+        let t1 = mk_png(12, 12, [240, 200, 10, 255]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let layout = FragmentLayout {
+            w: 24,
+            h: 12,
+            parts: vec![
+                FragmentPart {
+                    url: format!("http://{addr}/cdn/t0.png"),
+                    x: 0,
+                    y: 0,
+                    w: 12,
+                    h: 12,
+                },
+                FragmentPart {
+                    url: format!("http://{addr}/cdn/t1.png"),
+                    x: 12,
+                    y: 0,
+                    w: 12,
+                    h: 12,
+                },
+            ],
+        };
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&layout).unwrap());
+        let worker_resp = serde_json::json!({
+            "ok": true,
+            "pages": [format!("http://{addr}/cdn/t0.png#amodl-frag={encoded}")]
+        })
+        .to_string();
+        let saw_supports_frag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_sf_clone = Arc::clone(&saw_supports_frag);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let worker_resp = worker_resp.clone();
+                let t0 = t0.clone();
+                let t1 = t1.clone();
+                let saw_sf_clone = Arc::clone(&saw_sf_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    if path == "/blocked-chapter" {
+                        let cf = "<html><title>Attention Required! | Cloudflare</title>Sorry, you have been blocked</html>";
+                        let resp = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cf}",
+                            cf.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if path == "/api/runner/resolve-pages" {
+                        if req.contains(r#""supports_fragments":true"#) {
+                            saw_sf_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{worker_resp}",
+                            worker_resp.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if path == "/cdn/t0.png" || path == "/cdn/t1.png" {
+                        let body = if path == "/cdn/t0.png" { t0 } else { t1 };
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let blocked_url = format!("http://{addr}/blocked-chapter");
+        let direct_res = get_chapter_page_urls(&client, &blocked_url, tmp.path()).await;
+        assert!(matches!(direct_res, Err(AppError::CloudflareBlocked(_))));
+
+        let callback_url = format!("http://{addr}/api/callback");
+        let fallback_pages = resolve_pages_via_worker(&client, &callback_url, "sec-tok", &blocked_url)
+            .await
+            .expect("worker fallback should decode #amodl-frag=");
+        assert!(saw_supports_frag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(fallback_pages.len(), 1);
+
+        let progress = Arc::new(TelegramProgress::new(
+            String::new(),
+            String::new(),
+            "",
+            "Worker Fallback".into(),
+            "Chapter 1".into(),
+            "cbz",
+            2,
+            "en",
+        ));
+        let files = download_all_images(
+            fallback_pages,
+            &blocked_url,
+            tmp.path(),
+            progress,
+            &client,
+            None,
+        )
+        .await;
+        assert_eq!(files.len(), 1);
+        let assembled = image::open(&files[0]).expect("open worker-fallback assembled png");
+        assert_eq!(assembled.dimensions(), (24, 12));
+        assert_eq!(assembled.get_pixel(3, 3), Rgba([10, 200, 30, 255]));
+        assert_eq!(assembled.get_pixel(20, 8), Rgba([240, 200, 10, 255]));
+
+        server.abort();
     }
 }

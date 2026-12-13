@@ -1,0 +1,15 @@
+{
+  "id": "noveldex.io",
+  "name": "NovelDex",
+  "lang": "en",
+  "version": "1.0.0",
+  "baseUrl": "https://noveldex.io",
+  "kind": "vinetheme",
+  "nsfw": true,
+  "popular":  {"url": "{baseUrl}/api/series"},
+  "latest":   {"url": "{baseUrl}/api/series"},
+  "search":   {"url": "{baseUrl}/api/series"},
+  "details":  {"url": "{baseUrl}/series/comic/{mangaUrl}"},
+  "chapters": {"url": "{baseUrl}/series/comic/{mangaUrl}"},
+  "pages":    {"url": "{baseUrl}/series/comic/{mangaUrl}/chapter/{chapterUrl}", "image_selector": ""}
+}

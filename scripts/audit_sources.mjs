@@ -61,6 +61,11 @@ const SOURCE_TARGETS = {
     chNum: 31,
     chapter: "https://elftoon.net/series/who-let-him-cultivate-immortality/chapter/31"
   },
+  "noveldex.io": {
+    manga: "https://noveldex.io/series/comic/pick-me-up",
+    chNum: 1,
+    chapter: "https://noveldex.io/series/comic/pick-me-up/chapter/1"
+  },
   "baozimh.org": {
     manga: "https://baozimh.org/manga/wuliandianfeng-pikapi",
     chNum: 1,
