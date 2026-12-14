@@ -1812,6 +1812,129 @@ async fn extract_html_pages(
     Ok(vec![])
 }
 
+fn decode_percent_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_iken_chapter_url(chapter_url: &str) -> Option<(String, String, String)> {
+    let parsed = Url::parse(chapter_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    let clean_host = host
+        .strip_prefix("www.")
+        .or_else(|| host.strip_prefix("api."))
+        .unwrap_or(&host);
+    let api_origin = match clean_host {
+        "vortexscans.org" => "https://api.vortexscans.org",
+        "nyxscans.com" => "https://api.nyxscans.com",
+        _ => return None,
+    };
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() < 3 || !segs[0].eq_ignore_ascii_case("series") {
+        return None;
+    }
+    let manga_slug = decode_percent_lossy(segs[1]);
+    let chapter_slug = decode_percent_lossy(segs[2]);
+    if manga_slug.is_empty() || chapter_slug.is_empty() {
+        return None;
+    }
+    Some((api_origin.to_string(), manga_slug, chapter_slug))
+}
+
+fn parse_iken_chapter_json(v: &Value) -> Result<Vec<PageItem>, AppError> {
+    let Some(ch) = v.get("chapter") else {
+        return Ok(vec![]);
+    };
+    let price = ch.get("price").and_then(|x| x.as_i64()).unwrap_or(0);
+    let is_purchased = ch.get("isPurchased").and_then(|x| x.as_bool()) == Some(true);
+    let is_accessible = ch.get("isAccessible").and_then(|x| x.as_bool());
+    let is_locked = ch.get("isLocked").and_then(|x| x.as_bool()) == Some(true)
+        || ch.get("isPermanentlyLocked").and_then(|x| x.as_bool()) == Some(true)
+        || ch.get("isLockedByCoins").and_then(|x| x.as_bool()) == Some(true)
+        || is_accessible == Some(false)
+        || (price > 0 && !is_purchased && is_accessible != Some(true));
+    if is_locked {
+        return Err(AppError::ChapterLocked(
+            "این چپتر قفل است (نیاز به سکه برای آزادسازی دارد).".to_string(),
+        ));
+    }
+    let Some(images) = ch.get("images").and_then(|x| x.as_array()) else {
+        return Ok(vec![]);
+    };
+    let mut items: Vec<(i64, usize, String)> = images
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, img)| {
+            let url = img.get("url").and_then(|u| u.as_str())?.trim().to_string();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return None;
+            }
+            let order = img
+                .get("order")
+                .and_then(|o| o.as_i64())
+                .unwrap_or(idx as i64);
+            Some((order, idx, url))
+        })
+        .collect();
+    items.sort_by_key(|(order, idx, _)| (*order, *idx));
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for (_, _, url) in items {
+        if seen.insert(url.clone()) {
+            out.push(PageItem::Single(url));
+        }
+    }
+    Ok(out)
+}
+
+async fn extract_iken_api_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
+    let Some((api_origin, manga_slug, chapter_slug)) = parse_iken_chapter_url(chapter_url) else {
+        return Ok(vec![]);
+    };
+    let site_origin = api_origin.replace("://api.", "://");
+    let Ok(api_url) = Url::parse_with_params(
+        &format!("{api_origin}/api/chapter"),
+        &[("mangaslug", manga_slug.as_str()), ("chapterslug", chapter_slug.as_str())],
+    ) else {
+        return Ok(vec![]);
+    };
+    let Ok(res) = client
+        .get(api_url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .header("Origin", &site_origin)
+        .header("Referer", format!("{site_origin}/"))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    else {
+        return Ok(vec![]);
+    };
+    if !res.status().is_success() {
+        return Ok(vec![]);
+    }
+    let Ok(v) = res.json::<Value>().await else {
+        return Ok(vec![]);
+    };
+    parse_iken_chapter_json(&v)
+}
+
 async fn extract_vortex_pages(client: &Client, chapter_url: &str) -> Result<Vec<PageItem>, AppError> {
     let Ok(res) = client
         .get(chapter_url)
@@ -5275,10 +5398,16 @@ async fn get_chapter_page_urls(
             return Ok(pages);
         }
     }
-    if host.contains("vortexscans.org") {
-        let pages = extract_vortex_pages(client, chapter_url).await?;
+    if host.contains("vortexscans.org") || host.contains("nyxscans.com") {
+        let pages = extract_iken_api_pages(client, chapter_url).await?;
         if !pages.is_empty() {
             return Ok(pages);
+        }
+        if host.contains("vortexscans.org") {
+            let fallback = extract_vortex_pages(client, chapter_url).await?;
+            if !fallback.is_empty() {
+                return Ok(fallback);
+            }
         }
     }
 
@@ -9644,5 +9773,53 @@ mod tests {
             build_archive_filename("Solo Leveling", "Special", "https://example.com/series/solo/chapter-7.2", "zip", "ch_only"),
             "ch007-2.zip"
         );
+    }
+
+    #[test]
+    fn test_iken_api_parsing_vortex_and_nyx() {
+        let parsed_nyx = parse_iken_chapter_url("https://nyxscans.com/series/let%27s-raise-the-villain-properly/chapter-45").unwrap();
+        assert_eq!(parsed_nyx.0, "https://api.nyxscans.com");
+        assert_eq!(parsed_nyx.1, "let's-raise-the-villain-properly");
+        assert_eq!(parsed_nyx.2, "chapter-45");
+
+        let parsed_vortex = parse_iken_chapter_url("https://vortexscans.org/series/the-hero's-millionth-regression/chapter-24").unwrap();
+        assert_eq!(parsed_vortex.0, "https://api.vortexscans.org");
+        assert_eq!(parsed_vortex.1, "the-hero's-millionth-regression");
+        assert_eq!(parsed_vortex.2, "chapter-24");
+
+        let free_json = json!({
+            "chapter": {
+                "isLocked": false,
+                "isPermanentlyLocked": false,
+                "isLockedByCoins": false,
+                "isAccessible": true,
+                "price": 0,
+                "images": [
+                    { "url": "https://cdn.example.org/p2.webp", "order": 1 },
+                    { "url": "https://cdn.example.org/p1.webp", "order": 0 },
+                    { "url": "https://cdn.example.org/p2.webp", "order": 2 }
+                ]
+            }
+        });
+        let pages = parse_iken_chapter_json(&free_json).unwrap();
+        assert_eq!(pages.len(), 2);
+        match (&pages[0], &pages[1]) {
+            (PageItem::Single(u1), PageItem::Single(u2)) => {
+                assert_eq!(u1, "https://cdn.example.org/p1.webp");
+                assert_eq!(u2, "https://cdn.example.org/p2.webp");
+            }
+            _ => panic!("expected Single PageItem"),
+        }
+
+        let locked_json = json!({
+            "chapter": {
+                "isLocked": true,
+                "isPermanentlyLocked": true,
+                "price": 100,
+                "isAccessible": false,
+                "images": []
+            }
+        });
+        assert!(matches!(parse_iken_chapter_json(&locked_json), Err(AppError::ChapterLocked(_))));
     }
 }
