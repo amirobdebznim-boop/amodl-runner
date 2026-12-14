@@ -128,6 +128,14 @@ static CH_EXTRACT_RE2: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:[?&](?:chapter|ch|episode|ep|no)=|/c|/|_)(\d+(?:\.\d+)?)(?:\.html|/|$)").unwrap()
 });
 
+static CH_KEYWORD_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:chapter|ch\.?|episode|ep\.?|چپتر|قسمت|فصل)\s*(\d+(?:\.\d+)?)").unwrap()
+});
+
+static FIRST_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d+(?:\.\d+)?)").unwrap()
+});
+
 static DUP_CH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)/chapter[-_]?(\d+(?:\.\d+)?)/chapter[-_]?(\d+(?:\.\d+)?)/?$").unwrap()
 });
@@ -199,6 +207,9 @@ struct Args {
 
     #[arg(long, default_value = "fa")]
     lang: String,
+
+    #[arg(long, default_value = "ch_title", value_parser = ["ch_title", "ch_only"])]
+    filename_format: String,
 
     #[arg(long, default_value_t = false)]
     resolve_manga: bool,
@@ -6498,7 +6509,7 @@ async fn send_telegram_document(
     file_size: u64,
     caption: &str,
     reply_markup: &Value,
-) -> Result<Option<i64>, String> {
+) -> Result<(Option<i64>, Option<String>), String> {
     let file_name = archive_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -6529,10 +6540,14 @@ async fn send_telegram_document(
         if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
             if v.get("ok").and_then(|b| b.as_bool()) != Some(false) {
                 let msg_id = v.pointer("/result/message_id").and_then(|m| m.as_i64());
-                return Ok(msg_id);
+                let file_id = v
+                    .pointer("/result/document/file_id")
+                    .and_then(|f| f.as_str())
+                    .map(|s| s.to_string());
+                return Ok((msg_id, file_id));
             }
         } else {
-            return Ok(None);
+            return Ok((None, None));
         }
     }
     Err(format!("Telegram upload failed ({file_size} bytes): {body_text}"))
@@ -6550,7 +6565,7 @@ async fn deliver_to_telegram(
     archive_format: &str,
     delivery_mode: &str,
     gofile_token: &str,
-) -> (bool, Option<String>, Option<String>) {
+) -> (bool, Option<String>, Option<String>, Option<String>) {
     let file_size = fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
     let size_mb = file_size as f64 / (1024.0 * 1024.0);
     let file_too_large = file_size as f64 > 49.5 * 1024.0 * 1024.0;
@@ -6602,7 +6617,7 @@ async fn deliver_to_telegram(
         preuploaded_temp = temp_res;
 
         match tg_res {
-            Ok(sent_msg_id) => {
+            Ok((sent_msg_id, doc_file_id)) => {
                 progress.delete(client).await;
                 if let Some(msg_id) = sent_msg_id {
                     let updated_markup = if let Some(ref temp) = preuploaded_temp {
@@ -6638,7 +6653,7 @@ async fn deliver_to_telegram(
                             .await;
                     }
                 }
-                return (true, None, preuploaded_temp.map(|t| t.url));
+                return (true, None, preuploaded_temp.map(|t| t.url), doc_file_id);
             }
             Err(err_msg) => {
                 eprintln!("{err_msg}");
@@ -6678,6 +6693,7 @@ async fn deliver_to_telegram(
         return (
             false,
             Some("Failed to upload to temporary storage".to_string()),
+            None,
             None,
         );
     };
@@ -6742,7 +6758,7 @@ async fn deliver_to_telegram(
             .await
         {
             if res.status().is_success() {
-                return (true, None, Some(upload.url));
+                return (true, None, Some(upload.url), None);
             }
         }
     }
@@ -6761,8 +6777,8 @@ async fn deliver_to_telegram(
         .send()
         .await
     {
-        Ok(res) => (res.status().is_success(), None, Some(upload.url)),
-        Err(e) => (false, Some(e.to_string()), Some(upload.url)),
+        Ok(res) => (res.status().is_success(), None, Some(upload.url), None),
+        Err(e) => (false, Some(e.to_string()), Some(upload.url), None),
     }
 }
 
@@ -6778,6 +6794,7 @@ struct RunOutcome {
     images_count: usize,
     exit_code: i32,
     temp_link: Option<String>,
+    file_id: Option<String>,
 }
 
 impl RunOutcome {
@@ -6795,8 +6812,97 @@ impl RunOutcome {
             images_count,
             exit_code: 1,
             temp_link: None,
+            file_id: None,
         }
     }
+}
+
+fn build_archive_filename(
+    title: &str,
+    label: &str,
+    chapter_url: &str,
+    format: &str,
+    filename_format: &str,
+) -> String {
+    let clean_title: String = SANITIZE_RE
+        .replace_all(title, " ")
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    let clean_title = if clean_title.is_empty() {
+        "Manga".to_string()
+    } else {
+        clean_title
+    };
+
+    let stripped_label = DATE_TIME_RE.replace(label, "").to_string();
+    let mut clean_label: String = SANITIZE_RE
+        .replace_all(&stripped_label, " ")
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
+
+    // Fallback: If label doesn't contain any digit, extract chapter number from chapter_url
+    if !clean_label.chars().any(|c| c.is_ascii_digit()) {
+        if let Some(caps) = CH_EXTRACT_RE1.captures(chapter_url) {
+            if let Some(m) = caps.get(1) {
+                clean_label = format!("Ch. {}", m.as_str());
+            }
+        } else if let Some(caps) = CH_EXTRACT_RE2.captures(chapter_url) {
+            if let Some(m) = caps.get(1) {
+                clean_label = format!("Ch. {}", m.as_str());
+            }
+        }
+    }
+    if clean_label.is_empty() {
+        clean_label = "Chapter".to_string();
+    }
+
+    if filename_format == "ch_only" {
+        let extracted_num = CH_KEYWORD_NUM_RE
+            .captures(&clean_label)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+            .or_else(|| {
+                FIRST_NUM_RE
+                    .captures(&clean_label)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().to_string())
+            })
+            .or_else(|| {
+                CH_EXTRACT_RE1
+                    .captures(chapter_url)
+                    .or_else(|| CH_EXTRACT_RE2.captures(chapter_url))
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().to_string())
+            });
+
+        if let Some(num_str) = extracted_num {
+            let mut parts = num_str.splitn(2, '.');
+            let raw_int = parts.next().unwrap_or("0");
+            let trimmed_int = raw_int.trim_start_matches('0');
+            let int_part = if trimmed_int.is_empty() {
+                "0"
+            } else {
+                trimmed_int
+            };
+            let padded_int = format!("{int_part:0>3}");
+            let frac_part = parts
+                .next()
+                .map(|f| f.trim_end_matches('0'))
+                .filter(|f| !f.is_empty());
+            return match frac_part {
+                Some(frac) => format!("ch{padded_int}-{frac}.{format}"),
+                None => format!("ch{padded_int}.{format}"),
+            };
+        }
+        return format!("{clean_label}.{format}");
+    }
+
+    // Format: Chapter number first, then manga title (e.g. "Ch. 10 - Solo Leveling.zip")
+    format!("{clean_label} - {clean_title}.{format}")
 }
 
 async fn run_pipeline(
@@ -7007,40 +7113,13 @@ async fn run_pipeline(
         .update(client, &pkg_stage, 85, true)
         .await;
 
-    let clean_title: String = SANITIZE_RE
-        .replace_all(&args.title, " ")
-        .trim()
-        .chars()
-        .take(80)
-        .collect();
-    let clean_title = if clean_title.is_empty() { "Manga".to_string() } else { clean_title };
-
-    let stripped_label = DATE_TIME_RE.replace(&args.label, "").to_string();
-    let mut clean_label: String = SANITIZE_RE
-        .replace_all(&stripped_label, " ")
-        .trim()
-        .chars()
-        .take(40)
-        .collect();
-
-    // Fallback: If label doesn't contain any digit, extract chapter number from chapter_url
-    if !clean_label.chars().any(|c| c.is_ascii_digit()) {
-        if let Some(caps) = CH_EXTRACT_RE1.captures(&args.chapter_url) {
-            if let Some(m) = caps.get(1) {
-                clean_label = format!("Ch. {}", m.as_str());
-            }
-        } else if let Some(caps) = CH_EXTRACT_RE2.captures(&args.chapter_url) {
-            if let Some(m) = caps.get(1) {
-                clean_label = format!("Ch. {}", m.as_str());
-            }
-        }
-    }
-    if clean_label.is_empty() {
-        clean_label = "Chapter".to_string();
-    }
-
-    // Format: Chapter number first, then manga title (e.g. "Ch. 10 - Solo Leveling.zip")
-    let archive_name = format!("{clean_label} - {clean_title}.{}", args.format);
+    let archive_name = build_archive_filename(
+        &args.title,
+        &args.label,
+        &args.chapter_url,
+        &args.format,
+        &args.filename_format,
+    );
     let archive_path = tmp_dir.path().join(archive_name);
 
     let final_file_size = match create_archive(&images, &archive_path) {
@@ -7076,7 +7155,7 @@ async fn run_pipeline(
         return RunOutcome::failed(msg, Some(final_file_size), pages_count, images_count);
     }
 
-    let (success, err, temp_link) = deliver_to_telegram(
+    let (success, err, temp_link, file_id) = deliver_to_telegram(
         client,
         &progress,
         &args.bot_token,
@@ -7100,6 +7179,7 @@ async fn run_pipeline(
             images_count,
             exit_code: 0,
             temp_link,
+            file_id,
         }
     } else {
         let e_msg = err.unwrap_or_else(|| "Delivery to Telegram failed".to_string());
@@ -7232,6 +7312,9 @@ async fn main() {
                 "status": "completed",
                 "file_size": outcome.file_size,
                 "temp_link": outcome.temp_link,
+                "file_id": outcome.file_id,
+                "archive_format": args.format,
+                "filename_format": args.filename_format,
             })
         };
 
@@ -9507,5 +9590,59 @@ mod tests {
         assert_eq!(assembled.get_pixel(20, 8), Rgba([240, 200, 10, 255]));
 
         server.abort();
+    }
+
+    #[test]
+    fn test_build_archive_filename_formats() {
+        assert_eq!(
+            build_archive_filename(
+                "Solo Leveling",
+                "Ch. 15",
+                "https://example.com/ch/15",
+                "zip",
+                "ch_title"
+            ),
+            "Ch. 15 - Solo Leveling.zip"
+        );
+        assert_eq!(
+            build_archive_filename("Solo Leveling", "Chapter 0", "https://example.com/ch/0", "zip", "ch_only"),
+            "ch000.zip"
+        );
+        assert_eq!(
+            build_archive_filename("Solo Leveling", "Chapter 5", "https://example.com/ch/5", "zip", "ch_only"),
+            "ch005.zip"
+        );
+        assert_eq!(
+            build_archive_filename("Solo Leveling", "Ch. 15", "https://example.com/ch/15", "cbz", "ch_only"),
+            "ch015.cbz"
+        );
+        assert_eq!(
+            build_archive_filename("Solo Leveling", "Chapter 120", "https://example.com/ch/120", "zip", "ch_only"),
+            "ch120.zip"
+        );
+        assert_eq!(
+            build_archive_filename("Solo Leveling", "Chapter 1024", "https://example.com/ch/1024", "zip", "ch_only"),
+            "ch1024.zip"
+        );
+        assert_eq!(
+            build_archive_filename("Solo Leveling", "Chapter 15.5", "https://example.com/ch/15.5", "zip", "ch_only"),
+            "ch015-5.zip"
+        );
+        assert_eq!(
+            build_archive_filename("Solo Leveling", "Chapter 0.5", "https://example.com/ch/0.5", "zip", "ch_only"),
+            "ch000-5.zip"
+        );
+        assert_eq!(
+            build_archive_filename("Solo Leveling", "Chapter 15.0", "https://example.com/ch/15.0", "zip", "ch_only"),
+            "ch015.zip"
+        );
+        assert_eq!(
+            build_archive_filename("Solo Leveling", "Season 2 Chapter 15.5", "https://example.com/ch/15.5", "zip", "ch_only"),
+            "ch015-5.zip"
+        );
+        assert_eq!(
+            build_archive_filename("Solo Leveling", "Special", "https://example.com/series/solo/chapter-7.2", "zip", "ch_only"),
+            "ch007-2.zip"
+        );
     }
 }

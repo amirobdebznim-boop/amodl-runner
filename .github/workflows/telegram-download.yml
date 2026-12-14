@@ -53,6 +53,11 @@ on:
         required: false
         default: 'fa'
         type: string
+      filename_format:
+        description: 'Archive filename format (ch_title or ch_only)'
+        required: false
+        default: 'ch_title'
+        type: string
 
 concurrency:
   group: download-${{ inputs.chat_id }}-${{ inputs.job_id }}
@@ -116,9 +121,11 @@ jobs:
           DOWNLOAD_DELIVERY_MODE: ${{ inputs.delivery_mode }}
           DOWNLOAD_BATCH_JSON: ${{ inputs.batch_json }}
           DOWNLOAD_LANG: ${{ inputs.lang }}
+          DOWNLOAD_FILENAME_FORMAT: ${{ inputs.filename_format }}
         run: |
           mkdir -p "$AMODL_CALLBACK_MARKER_DIR"
           LANG_ARG="${DOWNLOAD_LANG:-fa}"
+          FILENAME_FMT_ARG="${DOWNLOAD_FILENAME_FORMAT:-ch_title}"
           if [ -n "$DOWNLOAD_BATCH_JSON" ] && [ "$DOWNLOAD_BATCH_JSON" != "[]" ]; then
             echo "Running batch download from JSON..."
             echo "$DOWNLOAD_BATCH_JSON" | jq -c '.[]' | while read -r item; do
@@ -137,6 +144,7 @@ jobs:
                 --format "$DOWNLOAD_FORMAT" \
                 --delivery-mode "$DOWNLOAD_DELIVERY_MODE" \
                 --lang "$LANG_ARG" \
+                --filename-format "$FILENAME_FMT_ARG" \
                 --callback-url "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/download-callback" < /dev/null || echo "Batch item $LABEL ($JID) finished with non-zero exit code"
             done
           else
@@ -150,6 +158,7 @@ jobs:
               --format "$DOWNLOAD_FORMAT" \
               --delivery-mode "$DOWNLOAD_DELIVERY_MODE" \
               --lang "$LANG_ARG" \
+              --filename-format "$FILENAME_FMT_ARG" \
               --callback-url "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/download-callback"
           fi
 
