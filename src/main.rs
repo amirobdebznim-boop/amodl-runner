@@ -1557,6 +1557,115 @@ fn ensure_not_noveldex_novel_url(chapter_url: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+fn extract_next_data_initial_chapter_pages(html_text: &str, chapter_url: &str) -> Vec<String> {
+    let doc = Html::parse_document(html_text);
+    let Ok(next_sel) = Selector::parse("script#__NEXT_DATA__") else {
+        return vec![];
+    };
+    let Some(script_el) = doc.select(&next_sel).next() else {
+        return vec![];
+    };
+    let raw_json: String = script_el.text().collect();
+    let Ok(val) = serde_json::from_str::<Value>(&raw_json) else {
+        return vec![];
+    };
+    let Some(ch) = val.pointer("/props/pageProps/initialChapter") else {
+        return vec![];
+    };
+    let raw_items = ch
+        .get("images")
+        .and_then(|v| v.as_array())
+        .or_else(|| ch.get("pages").and_then(|v| v.as_array()));
+    let Some(items) = raw_items else {
+        return vec![];
+    };
+
+    let mut urls = Vec::with_capacity(items.len());
+    for item in items {
+        let cand = item
+            .as_str()
+            .or_else(|| item.get("url").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .unwrap_or("");
+        if cand.starts_with("http://") || cand.starts_with("https://") || cand.starts_with('/') {
+            let resolved = resolve_url(chapter_url, cand);
+            if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                urls.push(resolved);
+            }
+        }
+    }
+    dedup_strings(urls)
+}
+
+fn extract_mangak_title_id(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !(host == "mangak.io" || host.ends_with(".mangak.io")) {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 || segs[0] != "titles" {
+        return None;
+    }
+    let id = segs[1].split('-').next().unwrap_or("").trim();
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric())).then(|| id.to_string())
+}
+
+fn stale_mangak_chapter_number(raw_url: &str) -> Option<f64> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !(host == "mangak.io" || host.ends_with(".mangak.io")) {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() != 3 || segs[0] != "titles" {
+        return None;
+    }
+    let ch_lower = segs[2].to_ascii_lowercase();
+    let num_str = ch_lower.strip_prefix("chapter-")?;
+    num_str.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+async fn resolve_mangak_api_chapter_url(
+    client: &Client,
+    api_origin: &str,
+    chapter_url: &str,
+) -> Option<String> {
+    let title_id = extract_mangak_title_id(chapter_url)?;
+    let target_num = stale_mangak_chapter_number(chapter_url).or_else(|| {
+        let lower = chapter_url.to_ascii_lowercase();
+        let pos = lower.rfind("-chapter-")?;
+        let suffix = lower[pos + "-chapter-".len()..].trim_end_matches('/');
+        suffix.split(['/', '?', '#']).next()?.parse::<f64>().ok()
+    })?;
+    let endpoint = format!("{}/titles/{}/chapters?limit=500", api_origin.trim_end_matches('/'), title_id);
+    let res = client
+        .get(&endpoint)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .header("Referer", "https://mangak.io/")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let body: Value = res.json().await.ok()?;
+    let chapters = body.pointer("/data/chapters").and_then(|v| v.as_array())?;
+    for ch in chapters {
+        let num = ch
+            .get("number")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())));
+        if num == Some(target_num) {
+            if let Some(rel) = ch.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(resolve_url("https://mangak.io/", rel));
+            }
+        }
+    }
+    None
+}
+
 async fn extract_html_pages(
     client: &Client,
     mut chapter_url: String,
@@ -1610,6 +1719,11 @@ async fn extract_html_pages(
 
     if let Some(vt_pages) = extract_vinetheme_pages(client, &chapter_url, &html_text).await? {
         return Ok(vt_pages);
+    }
+
+    let next_ch_pages = extract_next_data_initial_chapter_pages(&html_text, &chapter_url);
+    if !next_ch_pages.is_empty() {
+        return Ok(next_ch_pages.into_iter().map(PageItem::Single).collect());
     }
 
     let rsc_pages = extract_valir_or_rsc_pages(&html_text, &chapter_url);
@@ -5442,9 +5556,27 @@ async fn get_chapter_page_urls(
         }
     }
 
+    if stale_mangak_chapter_number(&target_url).is_some() {
+        if let Some(healed) = resolve_mangak_api_chapter_url(client, "https://api.mangak.io", &target_url).await {
+            println!("[AmoDL] Healed stale MangaK chapter URL -> {healed}");
+            target_url = healed;
+        }
+    }
+
     let manifests = load_manifests(repo_root);
     let manifest = find_matching_manifest(&manifests, &target_url);
-    extract_html_pages(client, target_url, manifest).await
+    match extract_html_pages(client, target_url.clone(), manifest).await {
+        Err(AppError::Other(msg)) if msg.contains("404") && extract_mangak_title_id(&target_url).is_some() => {
+            if let Some(healed) = resolve_mangak_api_chapter_url(client, "https://api.mangak.io", &target_url).await {
+                if healed != target_url {
+                    let healed_manifest = find_matching_manifest(&manifests, &healed);
+                    return extract_html_pages(client, healed, healed_manifest).await;
+                }
+            }
+            Err(AppError::Other(msg))
+        }
+        res => res,
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -9821,5 +9953,66 @@ mod tests {
             }
         });
         assert!(matches!(parse_iken_chapter_json(&locked_json), Err(AppError::ChapterLocked(_))));
+    }
+
+    #[tokio::test]
+    async fn test_mangak_next_data_initial_chapter_and_stale_url_recovery() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let chapter_url = "https://mangak.io/titles/r8G0eegY-darling-why-cant-we-divorce/DoMwgLZ8-chapter-114";
+        let html = r#"
+            <html><body>
+              <img data-reader-page="" src="https://rx.qvzrc.org/r/p/a/b/1.webp"/>
+              <img src="https://rx.rzyn.net/stickers/senya/9.webp"/>
+              <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"initialChapter":{"id":"DoMwgLZ8","images":["https://rx.qvzrc.org/r/p/a/b/1.webp","https://rx.qvzrd.org/r/p/a/b/2.webp","https://rx.qvzre.org/r/p/a/b/3.webp","https://rx.qvzrf.org/r/p/a/b/4.webp"]}}}}</script>
+            </body></html>
+        "#;
+        let pages = extract_next_data_initial_chapter_pages(html, chapter_url);
+        assert_eq!(
+            pages,
+            vec![
+                "https://rx.qvzrc.org/r/p/a/b/1.webp",
+                "https://rx.qvzrd.org/r/p/a/b/2.webp",
+                "https://rx.qvzre.org/r/p/a/b/3.webp",
+                "https://rx.qvzrf.org/r/p/a/b/4.webp",
+            ]
+        );
+
+        assert_eq!(
+            extract_mangak_title_id("https://mangak.io/titles/r8G0eegY-darling-why-cant-we-divorce/chapter-114").as_deref(),
+            Some("r8G0eegY")
+        );
+        assert_eq!(
+            stale_mangak_chapter_number("https://mangak.io/titles/r8G0eegY-darling-why-cant-we-divorce/chapter-114"),
+            Some(114.0)
+        );
+        assert_eq!(stale_mangak_chapter_number(chapter_url), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"success":true,"data":{"chapters":[{"id":"DoMwgLZ8","url":"/titles/r8G0eegY-darling-why-cant-we-divorce/DoMwgLZ8-chapter-114","number":114}]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = Client::new();
+        let healed = resolve_mangak_api_chapter_url(
+            &client,
+            &format!("http://{addr}"),
+            "https://mangak.io/titles/r8G0eegY-darling-why-cant-we-divorce/chapter-114",
+        )
+        .await;
+        assert_eq!(healed.as_deref(), Some(chapter_url));
+        server.abort();
     }
 }
