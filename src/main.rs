@@ -6762,6 +6762,28 @@ fn format_temp_expiry_line(provider: &TempProvider, is_en: bool) -> String {
     }
 }
 
+fn send_document_timeout_secs(file_size: u64) -> u64 {
+    if file_size >= 25 * 1024 * 1024 { 120 } else { 60 }
+}
+
+fn fallback_delivery_reason(is_en: bool, file_too_large: bool, tg_upload_failed: bool) -> &'static str {
+    if is_en {
+        if file_too_large {
+            "Due to large file size (over 50 MB)"
+        } else if tg_upload_failed {
+            "Due to a Telegram direct upload error or timeout"
+        } else {
+            "Per direct delivery settings"
+        }
+    } else if file_too_large {
+        "به دلیل حجم بالای فایل (بیش از ۵۰ مگابایت)"
+    } else if tg_upload_failed {
+        "به دلیل خطا یا تایم‌اوت در ارسال مستقیم تلگرام"
+    } else {
+        "طبق تنظیمات تحویل مستقیم"
+    }
+}
+
 async fn send_telegram_document(
     client: &Client,
     bot_token: &str,
@@ -6790,7 +6812,7 @@ async fn send_telegram_document(
     let resp = client
         .post(format!("https://api.telegram.org/bot{bot_token}/sendDocument"))
         .multipart(form)
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(send_document_timeout_secs(file_size)))
         .send()
         .await
         .map_err(|e| format!("Direct file delivery exception: {e}"))?;
@@ -6837,6 +6859,7 @@ async fn deliver_to_telegram(
 
     let is_en = progress.is_en;
     let mut preuploaded_temp: Option<TempUploadResult> = None;
+    let mut tg_upload_failed = false;
 
     if !should_send_link {
         progress
@@ -6917,6 +6940,7 @@ async fn deliver_to_telegram(
                 return (true, None, preuploaded_temp.map(|t| t.url), doc_file_id);
             }
             Err(err_msg) => {
+                tg_upload_failed = true;
                 eprintln!("{err_msg}");
             }
         }
@@ -6961,30 +6985,20 @@ async fn deliver_to_telegram(
 
     let link_url = upload.url.clone();
     let expiry_text = format_temp_expiry_line(&upload.provider, is_en);
-    let reason_text = if is_en {
-        if file_too_large {
-            "Due to large file size (over 50 MB)"
-        } else {
-            "Per direct delivery settings"
-        }
-    } else if file_too_large {
-        "به دلیل حجم بالای فایل (بیش از ۵۰ مگابایت)"
-    } else {
-        "طبق تنظیمات تحویل مستقیم"
-    };
+    let reason_text = fallback_delivery_reason(is_en, file_too_large, tg_upload_failed);
 
     let msg_text = if is_en {
         format!(
-            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>File Ready!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>Format:</b> <code>ZIP</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}, your temporary direct download link is ready:\n\n🔗 <a href=\"{link_url}\"><b>Direct Download ZIP (Click here)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>Link expiry:</b> {expiry_text}."
+            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>File Ready!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>Format:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}, your temporary direct download link is ready:\n\n🔗 <a href=\"{link_url}\"><b>Direct Download {fmt_upper} (Click here)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>Link expiry:</b> {expiry_text}."
         )
     } else {
         format!(
-            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>فایل آماده شد!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>ZIP</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}، لینک دانلود مستقیم موقت برای شما ایجاد شد:\n\n🔗 <a href=\"{link_url}\"><b>دانلود مستقیم فایل ZIP (کلیک کنید)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>اعتبار لینک:</b> {expiry_text}."
+            "<tg-emoji emoji-id=\"5235695112419303615\">🎁</tg-emoji> <b>فایل آماده شد!</b>\n\n<tg-emoji emoji-id=\"5237868881267153432\">🔖</tg-emoji> <b>{title_esc}</b>\n<tg-emoji emoji-id=\"5303040337059543238\">🔥</tg-emoji> <b>{label_esc}</b>\n<tg-emoji emoji-id=\"5373342633798167891\">💾</tg-emoji> <b>فرمت:</b> <code>{fmt_upper}</code> ({size_mb:.1} MB)\n\n<tg-emoji emoji-id=\"5258382581375723416\">❗️</tg-emoji> {reason_text}، لینک دانلود مستقیم موقت برای شما ایجاد شد:\n\n🔗 <a href=\"{link_url}\"><b>دانلود مستقیم فایل {fmt_upper} (کلیک کنید)</b></a>\n\n<tg-emoji emoji-id=\"5296482716567495148\">⌛</tg-emoji> <b>اعتبار لینک:</b> {expiry_text}."
         )
     };
 
     let mut rows = vec![vec![json!({
-        "text": if is_en { format!("Direct Download (ZIP - {size_mb:.1}MB)") } else { format!("دانلود مستقیم (ZIP - {size_mb:.1}MB)") },
+        "text": if is_en { format!("Direct Download ({fmt_upper} - {size_mb:.1}MB)") } else { format!("دانلود مستقیم ({fmt_upper} - {size_mb:.1}MB)") },
         "icon_custom_emoji_id": "5373342633798167891",
         "url": link_url
     })]];
@@ -9003,6 +9017,21 @@ mod tests {
 
     #[test]
     fn test_temp_upload_helpers_and_keyboard() {
+        assert_eq!(send_document_timeout_secs(7 * 1024 * 1024), 60);
+        assert_eq!(send_document_timeout_secs(30 * 1024 * 1024), 120);
+        assert_eq!(
+            fallback_delivery_reason(true, false, true),
+            "Due to a Telegram direct upload error or timeout"
+        );
+        assert_eq!(
+            fallback_delivery_reason(false, false, false),
+            "طبق تنظیمات تحویل مستقیم"
+        );
+        assert_eq!(
+            fallback_delivery_reason(true, true, true),
+            "Due to large file size (over 50 MB)"
+        );
+
         assert_eq!(
             temp_upload_filename(Path::new("/tmp/Ch. 10 - Solo Leveling.cbz")),
             "Ch. 10 - Solo Leveling.zip"
