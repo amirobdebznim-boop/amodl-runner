@@ -2,25 +2,33 @@
   "id": "comix.to",
   "name": "Comix",
   "lang": "en",
-  "version": "1.0.0",
-  "baseUrl": "https://comix.to",
+  "version": "1.1.0",
+  "baseUrl": "https://comix.li",
   "kind": "comix",
   "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36",
   "nsfw": false,
+  "config": {
+    "alt_urls": [
+      "https://comix.to",
+      "https://comix.st",
+      "https://comix.ws"
+    ],
+    "note": "Pages are served by the signed /api/v1/chapters/{id} endpoint (X-Enc: 3); the runner has a dedicated extractor. HTML reader pages contain no page images, so there is no image selector."
+  },
   "popular": {
-    "url": "{baseUrl}/",
+    "url": "{baseUrl}/browse",
     "item_selector": "",
     "title_selector": "",
     "url_selector": ""
   },
   "latest": {
-    "url": "{baseUrl}/",
+    "url": "{baseUrl}/browse",
     "item_selector": "",
     "title_selector": "",
     "url_selector": ""
   },
   "search": {
-    "url": "{baseUrl}/search?q={query}",
+    "url": "{baseUrl}/browse?keyword={query}",
     "item_selector": "",
     "title_selector": "",
     "url_selector": ""
@@ -35,7 +43,7 @@
   },
   "pages": {
     "url": "{chapterUrl}",
-    "image_selector": "#reader img",
+    "image_selector": "",
     "image_attr": "src"
   }
 }

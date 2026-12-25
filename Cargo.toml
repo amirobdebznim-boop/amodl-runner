@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 aes-gcm = "0.10"
 base64 = "0.22"
+flate2 = "1"
 chrono = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
 futures = "0.3"

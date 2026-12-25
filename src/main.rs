@@ -376,10 +376,7 @@ fn find_matching_manifest<'a>(manifests: &'a [Value], chapter_url: &str) -> Opti
                 }
             }
         }
-        if let Some(alt_urls) = m
-            .pointer("/config/alt_urls")
-            .and_then(|v| v.as_array())
-        {
+        if let Some(alt_urls) = m.pointer("/config/alt_urls").and_then(|v| v.as_array()) {
             for alt in alt_urls.iter().filter_map(|v| v.as_str()) {
                 if let Some(alt_host) = clean_host(alt) {
                     if host_matches(&host, &alt_host) {
@@ -398,6 +395,1465 @@ fn dedup_strings(items: Vec<String>) -> Vec<String> {
         .into_iter()
         .filter(|x| seen.insert(x.clone()))
         .collect()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Comix (comix.li / comix.st / comix.ws, formerly comix.to)
+//
+// Pages come from GET /api/v1/chapters/{id}?v=0&w=0 signed with a `_` token
+// under a per-build key (kid + 1088 bytes of material) that the site's
+// secure-<build>-*.js chunk builds; answers are X-Enc: 3 (2-byte rotation +
+// raw deflate under a rotating XOR mask). Protocol facts were cross-checked
+// against the Keiyoushi extension's SiteKey/SecureKey (Apache-2.0).
+//
+// Unlike other clients, the key is NOT read by executing the site's chunk:
+// the material segments sit in the chunk as plain fields and the segment
+// table is a VM function blob that is decoded statically below (custom
+// base64, XOR key derivation, RE blob parse, opcode un-permutation). Every
+// stage validates and fails closed, so a build that changes the VM constants
+// yields a clear error instead of a wrong key. Site code is never executed.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const COMIX_HOSTS: [&str; 4] = ["comix.li", "comix.st", "comix.ws", "comix.to"];
+const COMIX_MATERIAL_SIZE: usize = 1088;
+const COMIX_MASK_SIZE: usize = 1024;
+
+fn is_comix_host(host: &str) -> bool {
+    COMIX_HOSTS.iter().any(|d| host_matches(host, d))
+}
+
+/// Parses /title/{hid}[-slug]/{chapterId}[-chapter-n] on a Comix host.
+/// Returns (api_origin, hid, chapter_id); comix.to links are served from
+/// comix.li because comix.to only shows the domain-move page now.
+fn parse_comix_chapter_url(chapter_url: &str) -> Option<(String, String, String)> {
+    let parsed = Url::parse(chapter_url).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    if !is_comix_host(&host) {
+        return None;
+    }
+    let re = Regex::new(r"^/title/([0-9a-z]{2,8})(?:-[^/]*)?/([0-9]{1,12})(?:-[^/]*)?/?$")
+        .expect("constant pattern");
+    let path = parsed.path().to_lowercase();
+    let caps = re.captures(&path)?;
+    let origin = if host_matches(&host, "comix.st") {
+        "https://comix.st"
+    } else if host_matches(&host, "comix.ws") {
+        "https://comix.ws"
+    } else {
+        "https://comix.li"
+    };
+    Some((origin.to_string(), caps[1].to_string(), caps[2].to_string()))
+}
+
+#[derive(Clone)]
+struct ComixKey {
+    kid: String,
+    material: Vec<u8>,
+}
+
+fn comix_sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut w = [0u32; 64];
+    for t in 0..16 {
+        w[t] = u32::from_be_bytes([
+            block[t * 4],
+            block[t * 4 + 1],
+            block[t * 4 + 2],
+            block[t * 4 + 3],
+        ]);
+    }
+    for t in 16..64 {
+        let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
+        let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
+        w[t] = w[t - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[t - 7])
+            .wrapping_add(s1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+        state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+    );
+    for t in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[t])
+            .wrapping_add(w[t]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (slot, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *slot = slot.wrapping_add(v);
+    }
+}
+
+/// SHA-256 continuing from a pre-absorbed state (one 64-byte block already
+/// compressed into `state_bytes`); `total_len` counts that block too.
+fn comix_sha256_from(state_bytes: &[u8], msg: &[u8], total_len: usize) -> [u8; 32] {
+    let mut data = msg.to_vec();
+    data.push(0x80);
+    while (total_len + data.len() - msg.len()) % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&((total_len as u64) * 8).to_be_bytes());
+    let mut state = [0u32; 8];
+    for i in 0..8 {
+        state[i] = u32::from_be_bytes([
+            state_bytes[i * 4],
+            state_bytes[i * 4 + 1],
+            state_bytes[i * 4 + 2],
+            state_bytes[i * 4 + 3],
+        ]);
+    }
+    for block in data.as_chunks::<64>().0 {
+        comix_sha256_compress(&mut state, block);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&state[i].to_be_bytes());
+    }
+    out
+}
+
+fn comix_sign(key: &ComixKey, path: &str, params: &[(String, String)]) -> String {
+    let mut entries: Vec<String> = params
+        .iter()
+        .filter(|(k, _)| k != "_")
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    entries.sort();
+    let canonical = if entries.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", entries.join("&"))
+    };
+    let msg = format!("z|{canonical}");
+    let inner = comix_sha256_from(&key.material[0..32], msg.as_bytes(), 64 + msg.len());
+    let outer = comix_sha256_from(&key.material[32..64], &inner, 64 + 32);
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    format!("{}~{}", key.kid, URL_SAFE_NO_PAD.encode(&outer[..12]))
+}
+
+fn comix_decrypt(key: &ComixKey, body: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    if body.len() < 2 {
+        return Err("پاسخ رمزگذاری‌شده Comix کوتاه‌تر از ۲ بایت است".to_string());
+    }
+    let rotation = (u16::from_be_bytes([body[0], body[1]]) as usize) % COMIX_MASK_SIZE;
+    let mask = &key.material[64..64 + COMIX_MASK_SIZE];
+    let deflated: Vec<u8> = body[2..]
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ mask[(rotation + i) % COMIX_MASK_SIZE])
+        .collect();
+    use std::io::Read as _;
+    let mut decoder = flate2::read::DeflateDecoder::new(&deflated[..]);
+    let mut out = Vec::new();
+    decoder
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("رمزگشایی پاسخ Comix ناموفق بود: {e}"))?;
+    if out.len() > limit {
+        return Err("پاسخ Comix از سقف اندازه مجاز بزرگ‌تر است".to_string());
+    }
+    Ok(out)
+}
+
+fn comix_parse_pages(payload: &Value, hid: &str) -> Result<Vec<PageItem>, AppError> {
+    let result = payload.get("result").unwrap_or(payload);
+    if let Some(url) = result.get("url").and_then(|v| v.as_str()) {
+        if let Some(owner) = url
+            .strip_prefix("/title/")
+            .and_then(|rest| rest.split(['-', '/']).next())
+        {
+            if !owner.is_empty() && owner != hid {
+                return Err(AppError::Other(
+                    "این چپتر Comix متعلق به مانگای دیگری است".to_string(),
+                ));
+            }
+        }
+    }
+    let pages = result
+        .get("pages")
+        .ok_or_else(|| AppError::Other("پاسخ Comix فهرست صفحه‌ها را ندارد".to_string()))?;
+    let base = pages
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let items = pages
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| AppError::Other("پاسخ Comix فهرست صفحه‌ها را ندارد".to_string()))?;
+    let mut out = Vec::new();
+    for item in items {
+        let Some(raw) = item.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let url = if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw.to_string()
+        } else {
+            format!("{base}/{}", raw.trim_start_matches('/'))
+        };
+        out.push(PageItem::Single(url));
+    }
+    if out.is_empty() {
+        return Err(AppError::Other(
+            "Comix برای این چپتر هیچ صفحه‌ای برنگرداند (ممکن است قفل باشد)".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+// --- Static key extraction from the secure chunk (no site code is run) ---
+
+const COMIX_VM_ALPHA: &str = "Fq3fuG20gyH5wIjSibDZxC+dU6s/J4RPolk9zmNcELW8aMXTOArvQKhVY7Bptne1";
+const COMIX_VM_STRKEY_MULT: i64 = 713405829;
+const COMIX_VM_FLAGS_XOR: u32 = 4284820822;
+
+fn comix_i32(x: i64) -> i32 {
+    (x & 0xFFFF_FFFF) as u32 as i32
+}
+
+fn comix_vm_ow() -> u32 {
+    fn step(dc: i64, dh: i64, shift: u32) -> i64 {
+        let dc = comix_i32(dc ^ (((dc as u32) >> shift) as i64)) as i64;
+        let v = dc * (65535 & dh) + ((comix_i32(dc * (dh >> 16)) as i64) << 16);
+        (comix_i32(v) as u32) as i64
+    }
+    let dc = step(2799605470, 4048520463, 16);
+    let dc = step(dc, 388256123, 13);
+    comix_i32(dc ^ ((comix_i32(dc) >> 16) as i64)) as u32
+}
+
+/// Decodes a JS string literal starting at `pos` (a quote byte).
+/// Returns (code points, position just past the closing quote).
+fn comix_js_string(src: &[u8], pos: usize) -> Option<(Vec<u32>, usize)> {
+    let quote = *src.get(pos)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut i = pos + 1;
+    let mut out: Vec<u32> = Vec::new();
+    while i < src.len() {
+        let b = src[i];
+        if b == quote {
+            return Some((out, i + 1));
+        }
+        if b == b'\n' {
+            return None;
+        }
+        if b != b'\\' {
+            // UTF-8 sequence
+            let s = std::str::from_utf8(&src[i..]).ok()?;
+            let ch = s.chars().next()?;
+            out.push(ch as u32);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        let esc = *src.get(i)?;
+        i += 1;
+        match esc {
+            b'n' => out.push(10),
+            b'r' => out.push(13),
+            b't' => out.push(9),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'v' => out.push(11),
+            b'0' => out.push(0),
+            b'x' => {
+                let hex = std::str::from_utf8(src.get(i..i + 2)?).ok()?;
+                out.push(u32::from_str_radix(hex, 16).ok()?);
+                i += 2;
+            }
+            b'u' => {
+                if src.get(i) == Some(&b'{') {
+                    let end = src[i..].iter().position(|&c| c == b'}')? + i;
+                    let hex = std::str::from_utf8(&src[i + 1..end]).ok()?;
+                    out.push(u32::from_str_radix(hex, 16).ok()?);
+                    i = end + 1;
+                } else {
+                    let hex = std::str::from_utf8(src.get(i..i + 4)?).ok()?;
+                    let mut cp = u32::from_str_radix(hex, 16).ok()?;
+                    i += 4;
+                    if (0xD800..0xDC00).contains(&cp)
+                        && src.get(i) == Some(&b'\\')
+                        && src.get(i + 1) == Some(&b'u')
+                    {
+                        let hex2 = std::str::from_utf8(src.get(i + 2..i + 6)?).ok()?;
+                        let lo = u32::from_str_radix(hex2, 16).ok()?;
+                        if (0xDC00..0xE000).contains(&lo) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            i += 6;
+                        }
+                    }
+                    out.push(cp);
+                }
+            }
+            b'\n' => {}
+            other => out.push(other as u32),
+        }
+    }
+    None
+}
+
+fn comix_codepoints_to_string(cps: &[u32]) -> Option<String> {
+    cps.iter().map(|&cp| char::from_u32(cp)).collect()
+}
+
+enum ComixArrayElem {
+    Str(String),
+    Call(i64),
+}
+
+/// Tries to parse an array literal at `pos` ('[') whose elements are string
+/// literals or single-number calls like `x(123)`. Returns elements and the
+/// position just past ']'.
+fn comix_js_array(src: &[u8], pos: usize) -> Option<(Vec<ComixArrayElem>, usize)> {
+    if src.get(pos) != Some(&b'[') {
+        return None;
+    }
+    let mut i = pos + 1;
+    let mut elems = Vec::new();
+    loop {
+        while i < src.len() && src[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match src.get(i) {
+            Some(b']') => return Some((elems, i + 1)),
+            Some(b'"') | Some(b'\'') => {
+                let (cps, next) = comix_js_string(src, i)?;
+                elems.push(ComixArrayElem::Str(comix_codepoints_to_string(&cps)?));
+                i = next;
+            }
+            Some(b) if b.is_ascii_alphabetic() || *b == b'_' || *b == b'$' => {
+                let start = i;
+                while i < src.len()
+                    && (src[i].is_ascii_alphanumeric() || src[i] == b'_' || src[i] == b'$')
+                {
+                    i += 1;
+                }
+                if src.get(i) != Some(&b'(') || start == i {
+                    return None;
+                }
+                i += 1;
+                let nstart = i;
+                if src.get(i) == Some(&b'-') {
+                    i += 1;
+                }
+                while i < src.len() && src[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if src.get(i) != Some(&b')') {
+                    return None;
+                }
+                let n: i64 = std::str::from_utf8(&src[nstart..i]).ok()?.parse().ok()?;
+                i += 1;
+                elems.push(ComixArrayElem::Call(n));
+            }
+            _ => return None,
+        }
+        while i < src.len() && src[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match src.get(i) {
+            Some(b',') => i += 1,
+            Some(b']') => return Some((elems, i + 1)),
+            _ => return None,
+        }
+        if elems.len() > 4096 {
+            return None;
+        }
+    }
+}
+
+fn comix_unrotate_pool(pool: &[String]) -> Result<Vec<String>, String> {
+    if pool.len() <= (477 - 261) as usize {
+        return Err("جدول رشته‌های Comix کوتاه‌تر از حد انتظار است؛ ساختار build عوض شده است".to_string());
+    }
+    fn lead_int(s: &str) -> f64 {
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            f64::NAN
+        } else {
+            digits.parse().unwrap_or(f64::NAN)
+        }
+    }
+    for r in 0..pool.len() {
+        let a: Vec<&String> = pool[r..].iter().chain(pool[..r].iter()).collect();
+        let w = |idx: i64| lead_int(a[(idx - 261) as usize]);
+        let v = w(440) / 1.0
+            + w(338) / 2.0 * (-w(473) / 3.0)
+            + -w(341) / 4.0
+            + -w(311) / 5.0 * (w(477) / 6.0)
+            + -w(465) / 7.0
+            + w(386) / 8.0
+            + w(411) / 9.0;
+        if v == 849487.0 {
+            return Ok(a.into_iter().cloned().collect());
+        }
+    }
+    Err("چرخش جدول رشته‌های Comix پیدا نشد؛ ساختار build عوض شده است".to_string())
+}
+
+fn comix_vm_b64(s: &str) -> Result<Vec<u8>, String> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 4 != 0 || bytes.is_empty() {
+        return Err("داده رمزگذاری‌شده Comix طول معتبر ندارد".to_string());
+    }
+    let mut table = [255u8; 128];
+    for (i, c) in COMIX_VM_ALPHA.bytes().enumerate() {
+        table[c as usize] = i as u8;
+    }
+    let pad = if bytes[bytes.len() - 1] != b'=' {
+        0
+    } else if bytes[bytes.len() - 2] == b'=' {
+        2
+    } else {
+        1
+    };
+    let mut out = vec![0u8; 3 * bytes.len() / 4 - pad];
+    let mut x2 = 0usize;
+    for chunk in bytes.as_chunks::<4>().0 {
+        let mut v = [0u8; 4];
+        for (j, &c) in chunk.iter().enumerate() {
+            v[j] = if c == b'=' {
+                0
+            } else if (c as usize) < 128 && table[c as usize] != 255 {
+                table[c as usize]
+            } else {
+                return Err("داده رمزگذاری‌شده Comix نویسه نامعتبر دارد".to_string());
+            };
+        }
+        let triple = [
+            (v[0] << 2) | (v[1] >> 4),
+            ((v[1] & 15) << 4) | (v[2] >> 2),
+            ((v[2] & 3) << 6) | v[3],
+        ];
+        for t in triple {
+            if x2 < out.len() {
+                out[x2] = t;
+                x2 += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn comix_vm_xor_key(table: &[String]) -> Result<Vec<u8>, String> {
+    let h = format!("{:08x}", comix_vm_ow());
+    let dl = format!("{h}Mozilla");
+    let raw = comix_vm_b64(
+        table
+            .len()
+            .checked_sub(2)
+            .and_then(|i| table.get(i))
+            .ok_or("جدول توابع Comix ناقص است")?,
+    )?;
+    if raw.len() < 8 {
+        return Err("کلید جدول توابع Comix ناقص است".to_string());
+    }
+    let x3: Vec<u8> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ h.as_bytes()[i % h.len()])
+        .collect();
+    let x4 = u32::from_le_bytes([x3[0], x3[1], x3[2], x3[3]]);
+    let iters = 8 + (u32::from_le_bytes([x3[4], x3[5], x3[6], x3[7]]) % 25);
+    let mut x7 = x4;
+    for _ in 0..iters {
+        x7 ^= x7 << 5;
+        x7 ^= x7 >> 17;
+        x7 ^= x7 << 13;
+    }
+    Ok(format!("{dl}{x7:08x}").into_bytes())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ComixConst {
+    Null,
+    Undefined,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Other,
+}
+
+struct ComixBlob {
+    consts: Vec<ComixConst>,
+    instr: Vec<(u32, i64)>,
+    xl: u32,
+    xf: u32,
+}
+
+struct ComixReader<'a> {
+    d: &'a [u8],
+    p: usize,
+}
+
+impl ComixReader<'_> {
+    fn byte(&mut self) -> Result<u8, String> {
+        let v = *self
+            .d
+            .get(self.p)
+            .ok_or("داده VM مربوط به Comix ناقص است")?;
+        self.p += 1;
+        Ok(v)
+    }
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(self.byte()? as u16 | ((self.byte()? as u16) << 8))
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(self.u16()? as u32 | ((self.u16()? as u32) << 16))
+    }
+    fn varint(&mut self) -> Result<i64, String> {
+        let d = self.varint_unsigned()? as u32;
+        Ok(((d >> 1) as i64) ^ -((d & 1) as i64))
+    }
+    fn varint_unsigned(&mut self) -> Result<i64, String> {
+        let (mut d, mut shift) = (0u64, 0u32);
+        loop {
+            let b = self.byte()?;
+            d |= ((b & 127) as u64) << shift;
+            shift += 7;
+            if b < 128 {
+                break;
+            }
+            if shift > 35 {
+                return Err("varint نامعتبر در داده VM مربوط به Comix".to_string());
+            }
+        }
+        Ok((d & 0xFFFF_FFFF) as i64)
+    }
+    fn utf8(&mut self) -> Result<String, String> {
+        let n = self.varint()?;
+        if n < 0 || self.p + n as usize > self.d.len() {
+            return Err("رشته نامعتبر در داده VM مربوط به Comix".to_string());
+        }
+        let raw = &self.d[self.p..self.p + n as usize];
+        self.p += n as usize;
+        String::from_utf8(raw.to_vec())
+            .map_err(|_| "رشته نامعتبر در داده VM مربوط به Comix".to_string())
+    }
+    fn encstr(&mut self, idx: usize, key: u32) -> Result<String, String> {
+        let n = self.varint()?;
+        if n < 0 || self.p + n as usize > self.d.len() {
+            return Err("رشته نامعتبر در داده VM مربوط به Comix".to_string());
+        }
+        let raw = &self.d[self.p..self.p + n as usize];
+        self.p += n as usize;
+        let mut x = ((key as i32) ^ comix_i32(COMIX_VM_STRKEY_MULT * idx as i64)) as u32;
+        if x == 0 {
+            x = 1;
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for &b in raw {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            out.push(b ^ (x & 255) as u8);
+        }
+        String::from_utf8(out).map_err(|_| "رشته نامعتبر در داده VM مربوط به Comix".to_string())
+    }
+}
+
+fn comix_parse_blob(data: &[u8]) -> Result<ComixBlob, String> {
+    // Flag bits of the VM version this was read from.
+    const F_RP: u32 = 16384;
+    const F_RV: u32 = 512;
+    const F_RZ: u32 = 2097152;
+    const F_RF: u32 = 4;
+    const F_RY: u32 = 8;
+    const F_RV2: u32 = 1048576;
+    const F_RU2: u32 = 4194304;
+    const F_RY2: u32 = 524288;
+    const F_RL: u32 = 8192;
+    const F_RU: u32 = 131072;
+    const F_RA: u32 = 2048;
+    const F_RZ2: u32 = 2;
+    const F_RF2: u32 = 262144;
+    const F_RR: u32 = 64;
+    const F_RD: u32 = 1024;
+    const F_RQ: u32 = 65536;
+    const F_D1: u32 = 1;
+    const F_D2: u32 = 32;
+    const F_D9: u32 = 4096;
+    const F_DK: u32 = 256;
+    const F_DR: u32 = 32768;
+    const F_DD: u32 = 128;
+    const F_DX: u32 = 8388608;
+
+    let mut r = ComixReader { d: data, p: 0 };
+    r.byte()?;
+    let flags = COMIX_VM_FLAGS_XOR ^ r.u32()?;
+    let x3 = r.varint()?;
+    let x4 = r.varint()?;
+    let mut xf = 0u32;
+    if flags & F_DK != 0 {
+        for _ in 0..r.varint()? {
+            r.varint()?;
+            r.varint()?;
+        }
+    }
+    if flags & F_RZ2 != 0 {
+        xf = r.u32()?;
+    }
+    if flags & F_RR != 0 {
+        r.varint()?;
+    }
+    let strkey = if flags & F_RD != 0 { r.u32()? } else { 0 };
+    let xl = if flags & F_RQ != 0 { r.u32()? } else { 0 };
+    if flags & F_RA != 0 {
+        r.varint()?;
+    }
+    if flags & F_RL != 0 {
+        r.varint()?;
+    }
+    if flags & F_DX != 0 {
+        r.u32()?;
+    }
+    if flags & F_RV2 != 0 {
+        r.u32()?;
+    }
+    if flags & F_D9 != 0 {
+        r.varint()?;
+    }
+    let _ = (F_RY2, F_RF, F_RY, F_DR, F_D2, F_RU2, F_RZ, F_RP, F_DD, F_RV);
+
+    let n_consts = r.varint()?;
+    if !(0..=100_000).contains(&n_consts) {
+        return Err("تعداد ثابت‌های VM مربوط به Comix نامعتبر است".to_string());
+    }
+    let mut consts = Vec::new();
+    for i in 0..n_consts as usize {
+        let t = r.byte()?;
+        consts.push(match t {
+            3 => ComixConst::Null,
+            6 => ComixConst::Undefined,
+            0 => ComixConst::Bool(false),
+            1 => ComixConst::Bool(true),
+            4 => {
+                let b = r.byte()? as i16;
+                ComixConst::Num(if b > 127 { b - 256 } else { b } as f64)
+            }
+            11 => {
+                let v = r.u16()? as i32;
+                ComixConst::Num(if v > 32767 { v - 65536 } else { v } as f64)
+            }
+            10 => ComixConst::Num(r.u32()? as i32 as f64),
+            9 => {
+                let lo = r.u32()? as u64;
+                let hi = r.u32()? as u64;
+                ComixConst::Num(f64::from_bits(lo | (hi << 32)))
+            }
+            7 => ComixConst::Str(if strkey != 0 {
+                r.encstr(i, strkey)?
+            } else {
+                r.utf8()?
+            }),
+            2 => {
+                r.utf8()?;
+                ComixConst::Other
+            }
+            8 => {
+                r.utf8()?;
+                r.utf8()?;
+                ComixConst::Other
+            }
+            5 => {
+                let n = r.varint()?;
+                if n < 0 || r.p + n as usize > data.len() {
+                    return Err("تابع تو در توی VM مربوط به Comix نامعتبر است".to_string());
+                }
+                let sub = data[r.p..r.p + n as usize].to_vec();
+                r.p += n as usize;
+                comix_parse_blob(&sub)?;
+                ComixConst::Other
+            }
+            _ => return Err(format!("برچسب ثابت ناشناخته در VM مربوط به Comix: {t}")),
+        });
+    }
+    let n_instr = r.varint()?;
+    if !(0..=1_000_000).contains(&n_instr) {
+        return Err("تعداد دستورهای VM مربوط به Comix نامعتبر است".to_string());
+    }
+    if flags & F_RU != 0 {
+        return Err("قالب دستور فشرده VM مربوط به Comix پشتیبانی نمی‌شود".to_string());
+    }
+    let mode = ((5683i64.wrapping_mul(x3)
+        ^ 48679i64.wrapping_mul(x4)
+        ^ 42487i64.wrapping_mul(n_instr)
+        ^ 54241i64.wrapping_mul(consts.len() as i64))
+        & 0xFFFF_FFFF)
+        & 3;
+    let xd = |r: &mut ComixReader| -> Result<u32, String> {
+        let b = r.byte()? as u32;
+        if b < 248 {
+            Ok(b)
+        } else {
+            Ok(248 + (((b - 248) << 8) | r.byte()? as u32))
+        }
+    };
+    let mut ops = Vec::new();
+    let mut args = Vec::new();
+    match mode {
+        2 => {
+            for _ in 0..n_instr {
+                args.push(r.varint_unsigned()? - 1);
+            }
+            for _ in 0..n_instr {
+                ops.push(xd(&mut r)?);
+            }
+        }
+        1 => {
+            for _ in 0..n_instr {
+                args.push(r.varint_unsigned()? - 1);
+                ops.push(xd(&mut r)?);
+            }
+        }
+        3 => {
+            for _ in 0..n_instr {
+                ops.push(xd(&mut r)?);
+                args.push(r.varint_unsigned()? - 1);
+            }
+        }
+        _ => {
+            for _ in 0..n_instr {
+                ops.push(xd(&mut r)?);
+            }
+            for _ in 0..n_instr {
+                args.push(r.varint_unsigned()? - 1);
+            }
+        }
+    }
+    if flags & F_RF2 != 0 {
+        for _ in 0..r.varint()? {
+            r.varint_unsigned()?;
+            r.varint()?;
+        }
+    }
+    if flags & F_D1 != 0 {
+        for _ in 0..r.varint()? {
+            r.varint()?;
+            r.varint()?;
+            r.varint()?;
+            r.varint()?;
+        }
+    }
+    if r.p != data.len() {
+        return Err("تجزیه داده VM مربوط به Comix کامل مصرف نشد".to_string());
+    }
+    Ok(ComixBlob {
+        consts,
+        instr: ops.into_iter().zip(args).collect(),
+        xl,
+        xf,
+    })
+}
+
+fn comix_vm_rs(dc_in: i64, dh: i64) -> u32 {
+    let dc = comix_i32(dc_in ^ (((dc_in as u32) >> 16) as i64)) ^ comix_i32(dh);
+    let dc = (338313u64 * (dc as u32 as u64)) & 0xFFFF_FFFF;
+    comix_i32(dc as i64 ^ ((dc >> 13) as i64)) as u32
+}
+
+fn comix_perm_tables(seed: u32) -> Vec<Vec<u32>> {
+    fn mul(a: u32, b: i32) -> u32 {
+        ((a as f64) * (b as f64)).rem_euclid(4294967296.0) as u32
+    }
+    let mut dh = 2433294567u32 ^ seed;
+    dh = mul(3304888433, comix_i32((dh ^ (dh >> 15)) as i64));
+    dh = mul(2427657035, comix_i32((dh ^ (dh >> 13)) as i64));
+    let mult1 = 513 | dh;
+    dh = mul(761858381, comix_i32((dh ^ (dh >> 17)) as i64));
+    dh = mul(1957519503, comix_i32((dh ^ (dh >> 11)) as i64));
+    let mult2 = 8193 | dh;
+    let mut tables = Vec::new();
+    for h in 0..8i64 {
+        let mut x1: Vec<u32> = (0..512).collect();
+        let mut x2 = comix_vm_rs(
+            (seed as i32 ^ comix_i32(h * mult1 as i64)) as i64,
+            mult2 as i64,
+        );
+        for x4 in (1..512u32).rev() {
+            x2 = comix_vm_rs((x2 ^ x4) as i64, mult2 as i64);
+            let x5 = (x2 % (x4 + 1)) as usize;
+            x1.swap(x4 as usize, x5);
+        }
+        let mut inv = vec![0u32; 512];
+        for (i, &v) in x1.iter().enumerate() {
+            inv[v as usize] = i as u32;
+        }
+        tables.push(inv);
+    }
+    tables
+}
+
+/// Finds a VM wrapper call `name(this, <index>, ...)` in `segment` and
+/// returns (index, capture names from the _$EPDZVS property).
+fn comix_vm_call(segment: &str) -> Option<(i64, Vec<String>)> {
+    let re = Regex::new(r"[A-Za-z_$][\w$]*\(this,(\d+),").ok()?;
+    let caps = re.captures(segment)?;
+    let index: i64 = caps[1].parse().ok()?;
+    let rest = &segment[caps.get(0)?.end()..];
+    let mut names = Vec::new();
+    if let Some(pos) = rest.find("_$EPDZVS") {
+        let after = &rest[pos..];
+        if let Some(arr) = after.find(":[") {
+            if arr < 40 {
+                let inner = &after[arr + 2..];
+                if let Some(end) = inner.find(']') {
+                    names = inner[..end]
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+            }
+        }
+        if names.is_empty() && after.contains("Object.defineProperties") {
+            let name_re =
+                Regex::new(r#""value":([A-Za-z_$][\w$]*)|return ([A-Za-z_$][\w$]*)"#).ok()?;
+            // Only the defineProperties object, which ends at the captures close.
+            let limit = after.find("\"_$HAXcQ9\"").unwrap_or(after.len());
+            for c in name_re.captures_iter(&after[..limit]) {
+                if let Some(m) = c.get(1).or_else(|| c.get(2)) {
+                    names.push(m.as_str().to_string());
+                }
+            }
+        }
+    }
+    Some((index, names))
+}
+
+fn comix_function_segment<'a>(chunk: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("function {name}(");
+    let start = chunk.find(&needle)?;
+    Some(&chunk[start..usize::min(chunk.len(), start + 4000)])
+}
+
+fn comix_var_vm_index(chunk: &str, name: &str) -> Option<i64> {
+    // `name=(()=>vmk...(this,<index>,` possibly after `var ` or a comma.
+    let re = Regex::new(&format!(
+        r"(?:^|[,;])\s*(?:var\s+)?{}\s*=\s*\(\(\)\s*=>\s*[A-Za-z_$][\w$]*\(this,(\d+),",
+        regex::escape(name)
+    ))
+    .ok()?;
+    re.captures(chunk)?[1].parse().ok()
+}
+
+enum ComixField {
+    Bytes(Vec<i64>),
+    Text(Vec<u32>),
+}
+
+fn comix_data_fields(chunk: &str, object: &str) -> HashMap<String, ComixField> {
+    let mut fields = HashMap::new();
+    let re = match Regex::new(&format!(
+        r"(?:^|[,;])\s*{}\.([A-Za-z_$][\w$]*)\s*=",
+        regex::escape(object)
+    )) {
+        Ok(re) => re,
+        Err(_) => return fields,
+    };
+    let bytes = chunk.as_bytes();
+    for caps in re.captures_iter(chunk) {
+        let field = caps[1].to_string();
+        let mut pos = caps.get(0).unwrap().end();
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        match bytes.get(pos) {
+            Some(b'[') => {
+                // Number array.
+                let mut i = pos + 1;
+                let mut nums = Vec::new();
+                let mut ok = true;
+                loop {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b']') {
+                        break;
+                    }
+                    let start = i;
+                    if bytes.get(i) == Some(&b'-') {
+                        i += 1;
+                    }
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if start == i {
+                        ok = false;
+                        break;
+                    }
+                    match std::str::from_utf8(&bytes[start..i])
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                    {
+                        Some(n) => nums.push(n),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    match bytes.get(i) {
+                        Some(b',') => i += 1,
+                        Some(b']') => break,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !nums.is_empty() {
+                    fields.insert(field, ComixField::Bytes(nums));
+                }
+            }
+            Some(b'"') | Some(b'\'') => {
+                if let Some((cps, _)) = comix_js_string(bytes, pos) {
+                    fields.insert(field, ComixField::Text(cps));
+                }
+            }
+            _ => {}
+        }
+    }
+    fields
+}
+
+/// Statically extracts (kid, material) from a secure chunk. Never executes it.
+fn comix_extract_key_static(chunk: &str) -> Result<ComixKey, String> {
+    let kid_re = Regex::new(
+        r#"["']kid["']\s*:\s*["']([^"']+)["']\s*,\s*["']material["']\s*:\s*([A-Za-z_$][\w$]*)"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let caps = kid_re
+        .captures(chunk)
+        .ok_or("شیء کلید Comix در chunk پیدا نشد؛ ساختار build عوض شده است")?;
+    let kid = caps[1].to_string();
+    let material_fn = caps[2].to_string();
+
+    let seg = comix_function_segment(chunk, &material_fn)
+        .ok_or("تابع material مربوط به Comix پیدا نشد")?;
+    let (_, caps_names) =
+        comix_vm_call(seg).ok_or("فراخوانی VM تابع material مربوط به Comix پیدا نشد")?;
+    if caps_names.len() < 2 {
+        return Err("captureهای تابع material مربوط به Comix ناقص است".to_string());
+    }
+    let segments_var = &caps_names[0];
+    let decode_fn = &caps_names[1];
+    let segments_index =
+        comix_var_vm_index(chunk, segments_var).ok_or("شاخص تابع segmentهای Comix پیدا نشد")?;
+    let decode_seg =
+        comix_function_segment(chunk, decode_fn).ok_or("تابع decode مربوط به Comix پیدا نشد")?;
+    let (_, decode_caps) =
+        comix_vm_call(decode_seg).ok_or("فراخوانی VM تابع decode مربوط به Comix پیدا نشد")?;
+    let data_object = decode_caps
+        .first()
+        .ok_or("شیء داده Comix پیدا نشد")?
+        .clone();
+    let fields = comix_data_fields(chunk, &data_object);
+
+    // Max top-level VM index and the string pool / function tables.
+    let vm_re = Regex::new(r"[A-Za-z_$][\w$]*\(this,(\d+),").map_err(|e| e.to_string())?;
+    let max_vm_index = vm_re
+        .captures_iter(chunk)
+        .filter_map(|c| c[1].parse::<i64>().ok())
+        .max()
+        .ok_or("فراخوانی VM در chunk مربوط به Comix پیدا نشد")?;
+
+    let bytes = chunk.as_bytes();
+    let mut pool: Option<Vec<String>> = None;
+    let mut tables: Vec<Vec<ComixArrayElem>> = Vec::new();
+    for pos in 0..bytes.len() {
+        if bytes[pos] != b'[' {
+            continue;
+        }
+        // Cheap pre-filter: next non-space must start a string or a call.
+        let mut j = pos + 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        match bytes.get(j) {
+            Some(b'"') | Some(b'\'') => {}
+            Some(b) if b.is_ascii_alphabetic() || *b == b'_' || *b == b'$' => {}
+            _ => continue,
+        }
+        let Some((elems, _)) = comix_js_array(bytes, pos) else {
+            continue;
+        };
+        if elems.len() < 50 {
+            continue;
+        }
+        if elems.iter().all(|e| matches!(e, ComixArrayElem::Str(_))) {
+            let strs: Vec<String> = elems
+                .into_iter()
+                .map(|e| match e {
+                    ComixArrayElem::Str(s) => s,
+                    ComixArrayElem::Call(_) => unreachable!(),
+                })
+                .collect();
+            if pool.as_ref().is_none_or(|p| strs.len() > p.len()) {
+                pool = Some(strs);
+            }
+        } else {
+            tables.push(elems);
+        }
+    }
+    let pool = pool.ok_or("جدول رشته‌های Comix پیدا نشد")?;
+    let pool = comix_unrotate_pool(&pool)?;
+    let table_elems = tables
+        .into_iter()
+        .find(|t| t.len() as i64 == max_vm_index + 3)
+        .ok_or("جدول توابع Comix پیدا نشد")?;
+    let mut table: Vec<String> = Vec::new();
+    for elem in table_elems {
+        match elem {
+            ComixArrayElem::Str(s) => table.push(s),
+            ComixArrayElem::Call(wi) => {
+                let idx = (wi - 261) as usize;
+                table.push(
+                    pool.get(idx)
+                        .ok_or("ارجاع جدول توابع Comix بیرون از جدول رشته‌هاست")?
+                        .clone(),
+                );
+            }
+        }
+    }
+
+    let key = comix_vm_xor_key(&table)?;
+    let blob_enc = table
+        .get(segments_index as usize)
+        .ok_or("تابع segmentهای Comix در جدول نیست")?;
+    let raw = comix_vm_b64(blob_enc)?;
+    let blob_bytes: Vec<u8> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ key[i % key.len()])
+        .collect();
+    let blob = comix_parse_blob(&blob_bytes)?;
+
+    let tables_perm = if blob.xf != 0 {
+        Some(comix_perm_tables(blob.xf))
+    } else {
+        None
+    };
+    let mut loads: Vec<&ComixConst> = Vec::new();
+    for (pc, (op, operand)) in blob.instr.iter().enumerate() {
+        let mut sh = op ^ blob.xl;
+        if let Some(tables) = &tables_perm {
+            let idx = (((641369i64.wrapping_mul((pc as i64 + 1) ^ blob.xf as i32 as i64))
+                & 0xFFFF_FFFF)
+                >> 13)
+                & 7;
+            sh = *tables[idx as usize]
+                .get(sh as usize)
+                .ok_or("opcode نامعتبر در VM مربوط به Comix")?;
+        }
+        if [29u32, 56, 105].contains(&sh) {
+            let const_idx = ((operand ^ blob.xl as i64) & 0xFF_FFFF) as usize;
+            loads.push(
+                blob.consts
+                    .get(const_idx)
+                    .ok_or("ارجاع ثابت نامعتبر در VM مربوط به Comix")?,
+            );
+        }
+    }
+    if loads.len() % 8 != 0 || loads.is_empty() {
+        return Err("توالی segmentهای کلید Comix معتبر نیست".to_string());
+    }
+
+    let mut material = vec![0u8; COMIX_MATERIAL_SIZE];
+    let mut covered = vec![0u8; COMIX_MATERIAL_SIZE];
+    for group in loads.as_chunks::<8>().0 {
+        fn as_str(c: &ComixConst) -> Option<&str> {
+            match c {
+                ComixConst::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+        let as_num = |c: &ComixConst| match c {
+            ComixConst::Num(n) => Some(*n as i64),
+            _ => None,
+        };
+        if as_str(group[1]) != Some("id")
+            || as_str(group[3]) != Some("start")
+            || as_str(group[5]) != Some("mask")
+            || as_str(group[7]) != Some("enc")
+        {
+            return Err("الگوی segment کلید Comix ناشناخته است".to_string());
+        }
+        let seg_id = as_str(group[0]).ok_or("شناسه segment کلید Comix نامعتبر است")?;
+        let start = as_num(group[2]).ok_or("شروع segment کلید Comix نامعتبر است")?;
+        let mask = as_num(group[4]).ok_or("mask segment کلید Comix نامعتبر است")?;
+        let enc = as_num(group[6]).ok_or("enc segment کلید Comix نامعتبر است")?;
+        let field = fields
+            .get(seg_id)
+            .ok_or("داده segment کلید Comix پیدا نشد")?;
+        let raw: Vec<i64> = match (enc, field) {
+            (1, ComixField::Text(cps)) => cps.iter().map(|&cp| cp as i64 - 33).collect(),
+            (2, ComixField::Bytes(nums)) => nums.iter().skip(1).copied().collect(),
+            (0, ComixField::Bytes(nums)) => nums.clone(),
+            _ => return Err("قالب داده segment کلید Comix ناشناخته است".to_string()),
+        };
+        if start < 0 || start as usize + raw.len() > COMIX_MATERIAL_SIZE {
+            return Err("segment کلید Comix بیرون از محدوده است".to_string());
+        }
+        for (j, b) in raw.iter().enumerate() {
+            material[start as usize + j] = ((b ^ mask) & 255) as u8;
+            covered[start as usize + j] += 1;
+        }
+    }
+    if covered.iter().any(|&c| c != 1) {
+        return Err("segmentهای کلید Comix دقیقاً کل material را پوشش نمی‌دهند".to_string());
+    }
+    Ok(ComixKey { kid, material })
+}
+
+struct ComixFetch {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn comix_fetch(
+    client: &Client,
+    url: &str,
+    referer: &str,
+    json: bool,
+    limit: usize,
+) -> Result<ComixFetch, AppError> {
+    let req = client
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Referer", referer)
+        .header(
+            "Accept",
+            if json {
+                "application/json"
+            } else {
+                "text/html,application/xhtml+xml,*/*;q=0.8"
+            },
+        )
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("X-Rt", "0")
+        .timeout(Duration::from_secs(25));
+    match req.send().await {
+        Ok(res) => {
+            let status = res.status().as_u16();
+            let headers = res
+                .headers()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_str().to_lowercase(),
+                        v.to_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect();
+            let body = res
+                .bytes()
+                .await
+                .map_err(|e| AppError::Other(format!("دریافت پاسخ Comix ناموفق بود: {e}")))?
+                .to_vec();
+            if body.len() > limit {
+                return Err(AppError::Other(
+                    "پاسخ Comix از سقف اندازه مجاز بزرگ‌تر است".to_string(),
+                ));
+            }
+            Ok(ComixFetch {
+                status,
+                headers,
+                body,
+            })
+        }
+        Err(reqwest_err) => {
+            // Fall back to system curl (it honours proxy environment variables
+            // that reqwest was not built with). Tokens are stripped from the
+            // child environment and `--` guards the URL.
+            let accept = if json {
+                "application/json"
+            } else {
+                "text/html,application/xhtml+xml,*/*;q=0.8"
+            };
+            let out = Command::new("curl")
+                .args([
+                    "-sS",
+                    "-i",
+                    "--max-time",
+                    "25",
+                    "-A",
+                    USER_AGENT,
+                    "-H",
+                    &format!("Referer: {referer}"),
+                    "-H",
+                    &format!("Accept: {accept}"),
+                    "-H",
+                    "X-Requested-With: XMLHttpRequest",
+                    "-H",
+                    "X-Rt: 0",
+                    "--",
+                    url,
+                ])
+                .env_remove("TELEGRAM_BOT_TOKEN")
+                .env_remove("GOFILE_API_TOKEN")
+                .output()
+                .await
+                .map_err(|_| {
+                    AppError::Other(format!("اتصال به Comix ناموفق بود: {reqwest_err}"))
+                })?;
+            if !out.status.success() {
+                return Err(AppError::Other(format!(
+                    "اتصال به Comix ناموفق بود: {reqwest_err}"
+                )));
+            }
+            let mut raw = out.stdout;
+            // A proxy CONNECT answer precedes the real response in -i output.
+            loop {
+                let head_end = raw
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| (i, 4))
+                    .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
+                let Some((split0, sep)) = head_end else { break };
+                let first_line = String::from_utf8_lossy(&raw[..split0])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if first_line.contains("Connection Established")
+                    || first_line.starts_with("HTTP/1.1 1")
+                {
+                    raw = raw[split0 + sep..].to_vec();
+                } else {
+                    break;
+                }
+            }
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or_else(|| AppError::Other("پاسخ Comix قابل تجزیه نیست".to_string()))?;
+            let head = String::from_utf8_lossy(&raw[..split]).to_string();
+            let mut lines = head.lines();
+            let status: u16 = lines
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| AppError::Other("پاسخ Comix قابل تجزیه نیست".to_string()))?;
+            let headers = lines
+                .filter_map(|l| l.split_once(':'))
+                .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+                .collect();
+            let body = raw[split + 4..].to_vec();
+            if body.len() > limit {
+                return Err(AppError::Other(
+                    "پاسخ Comix از سقف اندازه مجاز بزرگ‌تر است".to_string(),
+                ));
+            }
+            Ok(ComixFetch {
+                status,
+                headers,
+                body,
+            })
+        }
+    }
+}
+
+static COMIX_KEY_CACHE: std::sync::Mutex<Option<(String, String, ComixKey, Instant)>> =
+    std::sync::Mutex::new(None);
+
+async fn comix_load_key(client: &Client, origin: &str, force: bool) -> Result<ComixKey, AppError> {
+    if !force {
+        if let Ok(cache) = COMIX_KEY_CACHE.lock() {
+            if let Some((cached_origin, _, key, at)) = &*cache {
+                if cached_origin == origin && at.elapsed() < Duration::from_secs(600) {
+                    return Ok(key.clone());
+                }
+            }
+        }
+    }
+    let browse = comix_fetch(client, &format!("{origin}/browse"), origin, false, 4 << 20).await?;
+    if browse.status != 200 {
+        let msg = format!(
+            "صفحه Comix برای خواندن کلید build پاسخ {} داد",
+            browse.status
+        );
+        return Err(if matches!(browse.status, 403 | 429 | 503) {
+            AppError::CloudflareBlocked(msg)
+        } else {
+            AppError::Other(msg)
+        });
+    }
+    let browse_html = String::from_utf8_lossy(&browse.body);
+    let main_re = Regex::new(r#"["'](/assets/build/[^"']+/main-[^"']+\.js)["']"#)
+        .map_err(|e| AppError::Other(e.to_string()))?;
+    let main_path = main_re
+        .captures(&browse_html)
+        .ok_or_else(|| AppError::Other("باندل اصلی Comix پیدا نشد".to_string()))?[1]
+        .to_string();
+    let main = comix_fetch(
+        client,
+        &format!("{origin}{main_path}"),
+        origin,
+        false,
+        4 << 20,
+    )
+    .await?;
+    if main.status != 200 {
+        let msg = format!("باندل اصلی Comix پاسخ {} داد", main.status);
+        return Err(if matches!(main.status, 403 | 429 | 503) {
+            AppError::CloudflareBlocked(msg)
+        } else {
+            AppError::Other(msg)
+        });
+    }
+    let main_js = String::from_utf8_lossy(&main.body);
+    let secure_re =
+        Regex::new(r"\./(secure-[\w-]+\.js)").map_err(|e| AppError::Other(e.to_string()))?;
+    let secure_name = secure_re
+        .captures(&main_js)
+        .ok_or_else(|| AppError::Other("chunk امنیتی Comix پیدا نشد".to_string()))?[1]
+        .to_string();
+    let dist = main_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let secure = comix_fetch(
+        client,
+        &format!("{origin}{dist}/{secure_name}"),
+        origin,
+        false,
+        4 << 20,
+    )
+    .await?;
+    if secure.status != 200 {
+        let msg = format!("chunk امنیتی Comix پاسخ {} داد", secure.status);
+        return Err(if matches!(secure.status, 403 | 429 | 503) {
+            AppError::CloudflareBlocked(msg)
+        } else {
+            AppError::Other(msg)
+        });
+    }
+    let chunk = String::from_utf8_lossy(&secure.body).to_string();
+    let key = comix_extract_key_static(&chunk).map_err(AppError::Other)?;
+    if let Ok(mut cache) = COMIX_KEY_CACHE.lock() {
+        *cache = Some((origin.to_string(), secure_name, key.clone(), Instant::now()));
+    }
+    Ok(key)
+}
+
+async fn extract_comix_pages(
+    client: &Client,
+    chapter_url: &str,
+) -> Result<Vec<PageItem>, AppError> {
+    let (origin, hid, chapter_id) = parse_comix_chapter_url(chapter_url)
+        .ok_or_else(|| AppError::Other("لینک چپتر Comix معتبر نیست".to_string()))?;
+    let path = format!("/chapters/{chapter_id}");
+    let params = vec![
+        ("v".to_string(), "0".to_string()),
+        ("w".to_string(), "0".to_string()),
+    ];
+    let referer = format!("{origin}/title/{hid}");
+    let mut force = false;
+    loop {
+        let key = comix_load_key(client, &origin, force).await?;
+        let token = comix_sign(&key, &path, &params);
+        let url = format!("{origin}/api/v1{path}?v=0&w=0&_={token}");
+        let res = comix_fetch(client, &url, &referer, true, 8 << 20).await?;
+        let enc = res
+            .headers
+            .get("x-enc")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if res.status == 200 {
+            // Some relays strip x-enc; an encrypted body is not JSON, so
+            // sniff that too instead of trusting the header alone.
+            let looks_encrypted = !res
+                .body
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                .is_some_and(|b| *b == b'{' || *b == b'[');
+            let plain = if enc == "3" || (enc.is_empty() && looks_encrypted) {
+                comix_decrypt(&key, &res.body, 8 << 20).map_err(AppError::Other)?
+            } else if enc.is_empty() {
+                res.body.clone()
+            } else {
+                return Err(AppError::Other(format!(
+                    "نسخه رمزگذاری پاسخ Comix پشتیبانی نمی‌شود: x-enc {enc}"
+                )));
+            };
+            let payload: Value = serde_json::from_slice(&plain)
+                .map_err(|e| AppError::Other(format!("پاسخ Comix JSON معتبر نیست: {e}")))?;
+            return comix_parse_pages(&payload, &hid);
+        }
+        let code = serde_json::from_slice::<Value>(&res.body)
+            .ok()
+            .and_then(|v| {
+                v.get("code")
+                    .and_then(|c| c.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default();
+        let token_refused =
+            ["missing_token", "invalid_token", "key_retired"].contains(&code.as_str());
+        if token_refused && !force {
+            // The build (and its key) rotates several times a day: read the
+            // current key once more and replay.
+            force = true;
+            continue;
+        }
+        if res.status == 429 || code.contains("captcha") || code.contains("waf") {
+            return Err(AppError::CloudflareBlocked(
+                "Comix درخواست را با چالش ضدربات (WAF) مسدود کرد".to_string(),
+            ));
+        }
+        if res.status == 404 {
+            return Err(AppError::Other(
+                "این چپتر در Comix یافت نشد (HTTP 404)".to_string(),
+            ));
+        }
+        if token_refused {
+            return Err(AppError::Other(
+                "Comix توکن امضا را رد کرد؛ کلید build شاید تازه عوض شده باشد".to_string(),
+            ));
+        }
+        return Err(AppError::Other(format!(
+            "Comix پاسخ HTTP {} داد{}",
+            res.status,
+            if code.is_empty() {
+                String::new()
+            } else {
+                format!(" ({code})")
+            }
+        )));
+    }
 }
 
 async fn extract_mangadex_pages(client: &Client, chapter_url: &str) -> Vec<PageItem> {
@@ -5394,6 +6850,10 @@ async fn get_chapter_page_urls(
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
         .unwrap_or_default();
 
+    if is_comix_host(&host) {
+        return extract_comix_pages(client, chapter_url).await;
+    }
+
     if is_godamh_host(&host) {
         return extract_godamh_pages(client, chapter_url).await;
     }
@@ -6216,6 +7676,17 @@ async fn download_all_images(
     client: &Client,
     proxy: Option<&WorkerProxyConfig>,
 ) -> Vec<PathBuf> {
+    // Comix page hosts refuse any Referer (403); the reader uses
+    // referrerPolicy="no-referrer".
+    let referer = if Url::parse(referer)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+        .is_some_and(|h| is_comix_host(&h))
+    {
+        ""
+    } else {
+        referer
+    };
     let page_urls_backup = page_urls.clone();
     let total = page_urls.len();
     let max_conc = if referer.contains("ac.qq.com") { 4 } else { 32 };
@@ -10043,5 +11514,122 @@ mod tests {
         .await;
         assert_eq!(healed.as_deref(), Some(chapter_url));
         server.abort();
+    }
+
+    #[test]
+    fn test_comix_url_parsing_and_host_matching() {
+        let (origin, hid, id) = parse_comix_chapter_url(
+            "https://comix.li/title/n93ny-the-crown-ill-claim/7276751-chapter-0",
+        )
+        .unwrap();
+        assert_eq!(origin, "https://comix.li");
+        assert_eq!(hid, "n93ny");
+        assert_eq!(id, "7276751");
+        // Old domain is served from comix.li; mirrors keep their origin.
+        assert_eq!(
+            parse_comix_chapter_url(
+                "https://comix.to/title/n93ny-the-crown-ill-claim/7276751-chapter-0"
+            )
+            .unwrap()
+            .0,
+            "https://comix.li"
+        );
+        assert_eq!(
+            parse_comix_chapter_url("https://comix.st/title/n93ny-x/7276751-chapter-0.5")
+                .unwrap()
+                .0,
+            "https://comix.st"
+        );
+        assert!(is_comix_host("www.comix.ws"));
+        assert!(!is_comix_host("evilcomix.li"));
+        assert!(!is_comix_host("comix.li.evil.example"));
+        assert!(parse_comix_chapter_url("https://comix.li/browse").is_none());
+    }
+
+    #[test]
+    fn test_comix_sign_decrypt_and_parse_pages() {
+        // Synthetic material: deterministic bytes, not a site key.
+        let material: Vec<u8> = (0..COMIX_MATERIAL_SIZE)
+            .map(|i| ((i * 37 + 11) % 251) as u8)
+            .collect();
+        let key = ComixKey {
+            kid: "tst".to_string(),
+            material,
+        };
+        let token = comix_sign(
+            &key,
+            "/chapters/7276751",
+            &[
+                ("w".to_string(), "0".to_string()),
+                ("v".to_string(), "0".to_string()),
+            ],
+        );
+        assert!(token.starts_with("tst~"));
+        assert_eq!(token.len(), 4 + 16);
+        // Signing is deterministic and parameter order does not matter.
+        assert_eq!(
+            token,
+            comix_sign(
+                &key,
+                "/chapters/7276751",
+                &[
+                    ("v".to_string(), "0".to_string()),
+                    ("w".to_string(), "0".to_string()),
+                ],
+            )
+        );
+
+        // Encrypt a fixed pages payload the way X-Enc: 3 does, then decode.
+        let payload = json!({
+            "status": "ok",
+            "result": {
+                "url": "/title/n93ny-the-crown-ill-claim/7276751-chapter-0",
+                "pages": {
+                    "baseUrl": "https://cdn.example.test/pages/",
+                    "items": [{"url": "001.webp"}, {"url": "https://cdn2.example.test/002.webp"}, {"url": ""}]
+                }
+            }
+        });
+        let plain = serde_json::to_vec(&payload).unwrap();
+        use std::io::Write as _;
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&plain).unwrap();
+        let deflated = encoder.finish().unwrap();
+        let rotation: usize = 1234;
+        let mask = &key.material[64..64 + COMIX_MASK_SIZE];
+        let mut body = (rotation as u16).to_be_bytes().to_vec();
+        body.extend(
+            deflated
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ mask[(rotation % COMIX_MASK_SIZE + i) % COMIX_MASK_SIZE]),
+        );
+        let decoded = comix_decrypt(&key, &body, 1 << 20).unwrap();
+        assert_eq!(decoded, plain);
+        let parsed: Value = serde_json::from_slice(&decoded).unwrap();
+        let pages = comix_parse_pages(&parsed, "n93ny").unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(comix_parse_pages(&parsed, "other").is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "live Comix request"]
+    async fn test_extract_comix_pages_live() {
+        let client = Client::new();
+        for url in [
+            "https://comix.li/title/n93ny-the-crown-ill-claim/7276751-chapter-0",
+            "https://comix.to/title/n93ny-the-crown-ill-claim/7276751-chapter-0",
+        ] {
+            let pages = extract_comix_pages(&client, url).await.unwrap();
+            assert!(!pages.is_empty(), "{url}");
+            println!("Comix ({url}): {} pages", pages.len());
+            if let PageItem::Single(first_url) = &pages[0] {
+                let img = fetch_image_bytes(&client, first_url, "").await;
+                assert!(img.is_some(), "failed to download first Comix image: {first_url}");
+                let bytes = img.unwrap();
+                assert!(detect_image_ext(&bytes).is_some(), "invalid image bytes from {first_url}");
+                println!("Comix first image OK: {} bytes", bytes.len());
+            }
+        }
     }
 }

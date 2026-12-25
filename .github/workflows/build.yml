@@ -37,6 +37,10 @@ jobs:
         continue-on-error: true
         run: cargo test test_magus -- --include-ignored --nocapture
 
+      - name: Run Comix unit & live tests
+        continue-on-error: true
+        run: cargo test test_comix -- --nocapture && cargo test test_extract_comix_pages_live -- --ignored --nocapture
+
       - name: Build native binary
         if: steps.cache-bin.outputs.cache-hit != 'true'
         run: |
