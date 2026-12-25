@@ -236,6 +236,11 @@ enum PageItem {
     Single(String),
     Strips(Vec<String>),
     Fragments(FragmentLayout),
+    ScrambledGrid {
+        url: String,
+        grid_size: u32,
+        perm: Vec<usize>,
+    },
 }
 
 #[derive(Debug)]
@@ -4436,6 +4441,342 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sha512_bytes(data: &[u8]) -> [u8; 64] {
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+        0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+        0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+        0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+        0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+        0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+        0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+        0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+        0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+        0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+        0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+        0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+        0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+    ];
+    let mut state: [u64; 8] = [
+        0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+    ];
+
+    let mut padded = Vec::with_capacity(data.len() + 144);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() + 16) % 128 != 0 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&((data.len() as u128).wrapping_mul(8)).to_be_bytes());
+
+    for chunk in padded.chunks_exact(128) {
+        let mut w = [0u64; 80];
+        for (i, slot) in w[..16].iter_mut().enumerate() {
+            let b = i * 8;
+            *slot = u64::from_be_bytes([
+                chunk[b], chunk[b + 1], chunk[b + 2], chunk[b + 3],
+                chunk[b + 4], chunk[b + 5], chunk[b + 6], chunk[b + 7],
+            ]);
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+
+    let mut out = [0u8; 64];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn descramble_grid_image(raw: &[u8], grid_size: u32, perm: &[usize]) -> Option<Vec<u8>> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{GenericImage, GenericImageView, Limits};
+
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    let mut reader = image::ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let (w, h) = (img.width(), img.height());
+    if (w as u64).saturating_mul(h as u64) > VINETHEME_MAX_PIXELS * 8 {
+        return None;
+    }
+    let expected = (grid_size as usize).checked_mul(grid_size as usize)?;
+    if grid_size == 0 || perm.len() != expected || w < grid_size * 8 || h < grid_size * 8 {
+        return Some(raw.to_vec());
+    }
+
+    let tile_w = ((w >> 3) / grid_size) << 3;
+    let tile_h = ((h >> 3) / grid_size) << 3;
+    let src = img.into_rgb8();
+    // Preserve unscrambled right/bottom remainder pixels outside the grid.
+    let mut dst = src.clone();
+
+    for (dst_idx, &src_idx) in perm.iter().enumerate() {
+        if src_idx >= expected {
+            return None;
+        }
+        let sx = (src_idx as u32 % grid_size) * tile_w;
+        let sy = (src_idx as u32 / grid_size) * tile_h;
+        let dx = (dst_idx as u32 % grid_size) * tile_w;
+        let dy = (dst_idx as u32 / grid_size) * tile_h;
+        let tile = src.view(sx, sy, tile_w, tile_h).to_image();
+        dst.copy_from(&tile, dx, dy).ok()?;
+    }
+
+    let mut out = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(&mut out, 95);
+    dst.write_with_encoder(encoder).ok()?;
+    Some(out)
+}
+
+fn is_magapoke_host(host: &str) -> bool {
+    host_matches(host, "pocket.shonenmagazine.com")
+}
+
+fn parse_magapoke_episode_id(chapter_url: &str) -> Option<u64> {
+    let u = Url::parse(chapter_url.trim()).ok()?;
+    let host = u.host_str()?.to_lowercase();
+    if !is_magapoke_host(&host) {
+        return None;
+    }
+    let segs: Vec<&str> = u.path_segments()?.filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        ["title", title_id, "episode", ep_id]
+            if title_id.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            ep_id.parse::<u64>().ok()
+        }
+        ["episode", ep_id] => ep_id.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn magapoke_hash_pair(key: &str, val: &str) -> String {
+    format!(
+        "{}_{}",
+        hex_lower(&sha256_bytes(key.as_bytes())),
+        hex_lower(&sha512_bytes(val.as_bytes()))
+    )
+}
+
+fn magapoke_request_hash(params: &[(&str, &str)]) -> String {
+    let mut sorted: Vec<(&str, &str)> = params.to_vec();
+    sorted.sort_by_key(|&(k, _)| k);
+    let joined = sorted
+        .into_iter()
+        .map(|(k, v)| magapoke_hash_pair(k, v))
+        .collect::<Vec<_>>()
+        .join(",");
+    let r = hex_lower(&sha256_bytes(joined.as_bytes()));
+    let empty_pair = magapoke_hash_pair("", "");
+    hex_lower(&sha512_bytes(format!("{r}{empty_pair}").as_bytes()))
+}
+
+fn decode_magapoke_seed(title_id: u64, scramble_seed: &str) -> Option<u32> {
+    if scramble_seed.is_empty() {
+        return None;
+    }
+    let alphabet = if title_id % 2 == 0 {
+        b"svdk0m7acl"
+    } else {
+        b"q6jtf2xnog"
+    };
+    let mut num: u32 = 0;
+    for &b in scramble_seed.as_bytes() {
+        let digit = alphabet.iter().position(|&a| a == b)? as u32;
+        num = num.checked_mul(10)?.checked_add(digit)?;
+    }
+    Some(num)
+}
+
+fn magapoke_tile_perm(
+    title_id: u64,
+    episode_id: u64,
+    scramble_seed: &str,
+    grid_size: u32,
+) -> Option<Vec<usize>> {
+    if grid_size == 0 {
+        return None;
+    }
+    let decoded = decode_magapoke_seed(title_id, scramble_seed)?;
+    let mut x = decoded ^ (title_id as u32).wrapping_add(episode_id as u32);
+    if x == 0 {
+        return None;
+    }
+    let n = (grid_size as usize).checked_mul(grid_size as usize)?;
+    let mut pairs = Vec::with_capacity(n);
+    for i in 0..n {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        pairs.push((x, i));
+    }
+    pairs.sort_by_key(|&(v, _)| v);
+    Some(pairs.into_iter().map(|(_, i)| i).collect())
+}
+
+fn parse_magapoke_viewer_response(
+    status: u16,
+    payload: &Value,
+    fallback_episode_id: u64,
+) -> Result<Vec<PageItem>, AppError> {
+    let response_code = payload
+        .get("response_code")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(-1);
+    let status_str = payload
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let error_message = payload
+        .get("error_message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let err_lower = error_message.to_lowercase();
+
+    if response_code == 3105
+        || err_lower.contains("unpurchased")
+        || err_lower.contains("purchase")
+        || err_lower.contains("ticket")
+    {
+        return Err(AppError::ChapterLocked(
+            "این چپتر در Magazine Pocket پولی/قفل است و نیاز به خرید دارد.".to_string(),
+        ));
+    }
+    if response_code == 3100 || status == 404 {
+        return Err(AppError::Other(
+            "این چپتر در Magazine Pocket یافت نشد.".to_string(),
+        ));
+    }
+    if !(200..300).contains(&status) || status_str != "success" {
+        return Err(AppError::Other(format!(
+            "خطای API سایت Magazine Pocket (HTTP {status}, code {response_code}): {error_message}"
+        )));
+    }
+
+    let page_urls: Vec<String> = payload
+        .get("page_list")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let title_id = payload.get("title_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let episode_id = payload
+        .get("episode_id")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(fallback_episode_id);
+    let scramble_seed = payload
+        .get("scramble_seed")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let perm = scramble_seed.and_then(|seed| magapoke_tile_perm(title_id, episode_id, seed, 4));
+    Ok(page_urls
+        .into_iter()
+        .map(|url| match &perm {
+            Some(p) => PageItem::ScrambledGrid {
+                url,
+                grid_size: 4,
+                perm: p.clone(),
+            },
+            None => PageItem::Single(url),
+        })
+        .collect())
+}
+
+async fn extract_magapoke_pages(
+    client: &Client,
+    chapter_url: &str,
+) -> Result<Vec<PageItem>, AppError> {
+    let episode_id = parse_magapoke_episode_id(chapter_url).ok_or_else(|| {
+        AppError::Other("لینک چپتر Magazine Pocket معتبر نیست.".to_string())
+    })?;
+    let ep_str = episode_id.to_string();
+    let hash = magapoke_request_hash(&[("episode_id", &ep_str)]);
+    let api_url = format!("https://api.pocket.shonenmagazine.com/web/episode/viewer?episode_id={episode_id}");
+
+    let res = client
+        .get(&api_url)
+        .header("User-Agent", USER_AGENT)
+        .header("Origin", "https://pocket.shonenmagazine.com")
+        .header("Referer", "https://pocket.shonenmagazine.com/")
+        .header("x-manga-hash", hash)
+        .header("x-manga-is-crawler", "false")
+        .header("x-manga-platform", "3")
+        .header("x-manga-client-id", "0")
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| AppError::Other(format!("خطا در اتصال به API سایت Magazine Pocket: {e}")))?;
+
+    let status = res.status().as_u16();
+    let body = res
+        .bytes()
+        .await
+        .map_err(|e| AppError::Other(format!("خطا در خواندن پاسخ API سایت Magazine Pocket: {e}")))?;
+
+    let payload: Value = serde_json::from_slice(&body).map_err(|e| {
+        AppError::Other(format!(
+            "پاسخ API سایت Magazine Pocket (HTTP {status}) JSON معتبر نیست: {e}"
+        ))
+    })?;
+
+    parse_magapoke_viewer_response(status, &payload, episode_id)
+}
+
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
     let mut k_block = [0u8; BLOCK];
@@ -6854,6 +7195,10 @@ async fn get_chapter_page_urls(
         return extract_comix_pages(client, chapter_url).await;
     }
 
+    if is_magapoke_host(&host) {
+        return extract_magapoke_pages(client, chapter_url).await;
+    }
+
     if is_godamh_host(&host) {
         return extract_godamh_pages(client, chapter_url).await;
     }
@@ -7478,6 +7823,22 @@ async fn download_single_image(
             let ext = detect_image_ext(&bytes)?;
             let filepath = output_dir.join(format!("{index:04}{ext}"));
             fs::write(&filepath, bytes).ok()?;
+            Some(filepath)
+        }
+        PageItem::ScrambledGrid {
+            url,
+            grid_size,
+            perm,
+        } => {
+            let bytes = fetch_image_bytes_with_proxy(client, &url, referer, proxy).await?;
+            let descrambled = tokio::task::spawn_blocking(move || {
+                descramble_grid_image(&bytes, grid_size, &perm)
+            })
+            .await
+            .ok()??;
+            let ext = detect_image_ext(&descrambled).unwrap_or(".jpg");
+            let filepath = output_dir.join(format!("{index:04}{ext}"));
+            fs::write(&filepath, descrambled).ok()?;
             Some(filepath)
         }
     }
@@ -11631,5 +11992,186 @@ mod tests {
                 println!("Comix first image OK: {} bytes", bytes.len());
             }
         }
+    }
+
+    #[test]
+    fn test_sha512_vectors() {
+        assert_eq!(
+            hex_lower(&sha512_bytes(b"")),
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+        );
+        assert_eq!(
+            hex_lower(&sha512_bytes(b"abc")),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+    }
+
+    #[test]
+    fn test_parse_magapoke_episode_id() {
+        assert_eq!(
+            parse_magapoke_episode_id("https://pocket.shonenmagazine.com/title/01349/episode/320332"),
+            Some(320332)
+        );
+        assert_eq!(
+            parse_magapoke_episode_id("https://pocket.shonenmagazine.com/episode/320332/?foo=1#bar"),
+            Some(320332)
+        );
+        assert_eq!(
+            parse_magapoke_episode_id("https://pocket.shonenmagazine.com/title/01349"),
+            None
+        );
+        assert_eq!(
+            parse_magapoke_episode_id("https://example.com/title/01349/episode/320332"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_magapoke_tile_perm() {
+        assert_eq!(
+            magapoke_tile_perm(1349, 320332, "tqxnjo6jo6", 4),
+            Some(vec![8, 12, 4, 10, 7, 5, 13, 1, 9, 11, 2, 14, 6, 15, 0, 3])
+        );
+        let even_perm = magapoke_tile_perm(2, 100, "svdk0m7acl", 4).unwrap();
+        assert_eq!(&even_perm[..5], &[13, 7, 1, 4, 9]);
+        assert_eq!(magapoke_tile_perm(1349, 320332, "invalid", 4), None);
+    }
+
+    #[test]
+    fn test_descramble_grid_image_roundtrip() {
+        use image::{Rgb, RgbImage};
+        let grid = 4u32;
+        let tw = 8u32;
+        let w = grid * tw + 2;
+        let h = grid * tw + 2;
+        let perm = magapoke_tile_perm(1349, 320332, "tqxnjo6jo6", grid).unwrap();
+
+        let tile_color = |idx: usize| -> Rgb<u8> {
+            let r = ((idx as u8) * 16 + 8).min(248);
+            let g = (((idx as u8) % 4) * 70 + 20).min(240);
+            let b = (((idx as u8) / 4) * 70 + 20).min(240);
+            Rgb([r, g, b])
+        };
+        let border_color = Rgb([250, 250, 10]);
+
+        let mut original = RgbImage::from_pixel(w, h, border_color);
+        for idx in 0..16 {
+            let gx = (idx as u32 % grid) * tw;
+            let gy = (idx as u32 / grid) * tw;
+            let c = tile_color(idx);
+            for y in gy..gy + tw {
+                for x in gx..gx + tw {
+                    original.put_pixel(x, y, c);
+                }
+            }
+        }
+
+        // Scramble: place original tile `dst_idx` at `src_idx = perm[dst_idx]`.
+        let mut scrambled = original.clone();
+        for (dst_idx, &src_idx) in perm.iter().enumerate() {
+            let c = tile_color(dst_idx);
+            let sx = (src_idx as u32 % grid) * tw;
+            let sy = (src_idx as u32 / grid) * tw;
+            for y in sy..sy + tw {
+                for x in sx..sx + tw {
+                    scrambled.put_pixel(x, y, c);
+                }
+            }
+        }
+
+        let mut png_bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(scrambled)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let out_bytes = descramble_grid_image(&png_bytes.into_inner(), grid, &perm).unwrap();
+        assert_eq!(detect_image_ext(&out_bytes), Some(".jpg"));
+
+        let decoded = image::load_from_memory(&out_bytes).unwrap().into_rgb8();
+        assert_eq!(decoded.dimensions(), (w, h));
+        let approx = |a: Rgb<u8>, b: Rgb<u8>| -> bool {
+            (0..3).all(|c| (a[c] as i32 - b[c] as i32).abs() <= 16)
+        };
+        for idx in 0..16 {
+            let cx = (idx as u32 % grid) * tw + tw / 2;
+            let cy = (idx as u32 / grid) * tw + tw / 2;
+            assert!(
+                approx(*decoded.get_pixel(cx, cy), tile_color(idx)),
+                "tile {idx} mismatch: got {:?}, expected {:?}",
+                decoded.get_pixel(cx, cy),
+                tile_color(idx)
+            );
+        }
+        assert!(approx(*decoded.get_pixel(w - 1, h - 1), border_color));
+    }
+
+    #[test]
+    fn test_parse_magapoke_viewer_response() {
+        let with_seed = json!({
+            "status": "success",
+            "response_code": 0,
+            "error_message": "",
+            "title_id": 1349,
+            "episode_id": 320332,
+            "scramble_seed": "tqxnjo6jo6",
+            "page_list": ["https://mgpk-cdn.magazinepocket.com/p1.jpg"]
+        });
+        let pages = parse_magapoke_viewer_response(200, &with_seed, 320332).unwrap();
+        assert!(matches!(&pages[0], PageItem::ScrambledGrid { grid_size: 4, perm, .. } if perm.len() == 16));
+
+        let no_seed = json!({
+            "status": "success",
+            "response_code": 0,
+            "error_message": "",
+            "title_id": 1349,
+            "episode_id": 320332,
+            "page_list": ["https://mgpk-cdn.magazinepocket.com/p1.jpg"]
+        });
+        let pages_plain = parse_magapoke_viewer_response(200, &no_seed, 320332).unwrap();
+        assert!(matches!(&pages_plain[0], PageItem::Single(u) if u.ends_with("/p1.jpg")));
+
+        let locked = json!({
+            "status": "error",
+            "response_code": 3105,
+            "error_message": "episode unpurchased."
+        });
+        assert!(matches!(
+            parse_magapoke_viewer_response(400, &locked, 448599),
+            Err(AppError::ChapterLocked(_))
+        ));
+
+        let not_found = json!({
+            "status": "error",
+            "response_code": 3100,
+            "error_message": "episode not found."
+        });
+        assert!(matches!(
+            parse_magapoke_viewer_response(400, &not_found, 999999),
+            Err(AppError::Other(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "live Magapoke request"]
+    async fn test_extract_magapoke_pages_live() {
+        let client = Client::new();
+        let url = "https://pocket.shonenmagazine.com/title/01349/episode/320332";
+        let pages = extract_magapoke_pages(&client, url).await.unwrap();
+        assert!(pages.len() >= 50, "expected >= 50 pages, got {}", pages.len());
+        println!("Magapoke ({url}): {} pages", pages.len());
+        let PageItem::ScrambledGrid {
+            url: img_url,
+            grid_size,
+            perm,
+        } = &pages[0]
+        else {
+            panic!("expected PageItem::ScrambledGrid for page 0");
+        };
+        let raw = fetch_image_bytes(&client, img_url, "https://pocket.shonenmagazine.com/")
+            .await
+            .expect("failed to download first Magapoke image");
+        let descrambled = descramble_grid_image(&raw, *grid_size, perm)
+            .expect("failed to descramble first Magapoke image");
+        assert_eq!(detect_image_ext(&descrambled), Some(".jpg"));
+        println!("Magapoke first image OK: {} bytes -> {} descrambled bytes", raw.len(), descrambled.len());
     }
 }
