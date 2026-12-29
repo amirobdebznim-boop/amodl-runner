@@ -1251,36 +1251,144 @@ fn comix_perm_tables(seed: u32) -> Vec<Vec<u32>> {
     tables
 }
 
-/// Finds a VM wrapper call `name(this, <index>, ...)` in `segment` and
-/// returns (index, capture names from the _$EPDZVS property).
+/// Splits top-level comma-separated arguments starting immediately after `(`.
+fn comix_split_call_args(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let limit = usize::min(bytes.len(), 4096);
+    let mut args = Vec::new();
+    let mut depth_paren = 0usize;
+    let mut depth_brack = 0usize;
+    let mut depth_brace = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < limit {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < limit {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => depth_paren += 1,
+            b')' => {
+                if depth_paren == 0 && depth_brack == 0 && depth_brace == 0 {
+                    let part = s[start..i].trim();
+                    if !part.is_empty() {
+                        args.push(part);
+                    }
+                    return args;
+                }
+                depth_paren = depth_paren.saturating_sub(1);
+            }
+            b'[' => depth_brack += 1,
+            b']' => depth_brack = depth_brack.saturating_sub(1),
+            b'{' => depth_brace += 1,
+            b'}' => depth_brace = depth_brace.saturating_sub(1),
+            b',' if depth_paren == 0 && depth_brack == 0 && depth_brace == 0 => {
+                args.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    args
+}
+
+/// Returns the balanced substring starting at `s[0]` (one of `(`, `[`, `{`).
+fn comix_balanced_slice(s: &str, open: u8, close: u8) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&s[..=i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds a VM wrapper call in `segment` supporting both:
+/// - old: `name(this, <index>, ..., {"_$EPDZVS": ...})`
+/// - new: `name(this, <capturesObj|void 0>, <index>, ...)` with randomized `"_$..."` keys.
 fn comix_vm_call(segment: &str) -> Option<(i64, Vec<String>)> {
-    let re = Regex::new(r"[A-Za-z_$][\w$]*\(this,(\d+),").ok()?;
-    let caps = re.captures(segment)?;
-    let index: i64 = caps[1].parse().ok()?;
-    let rest = &segment[caps.get(0)?.end()..];
+    let re = Regex::new(r"[A-Za-z_$][\w$]*\(this,").ok()?;
+    let m = re.find(segment)?;
+    let open_idx = segment[m.start()..].find('(')? + m.start();
+    let args = comix_split_call_args(&segment[open_idx + 1..]);
+    let (index, cap_obj) = if let Some(idx) = args.get(1).and_then(|a| a.parse::<i64>().ok()).filter(|&n| n >= 0) {
+        let obj = args
+            .iter()
+            .skip(2)
+            .copied()
+            .find(|a| a.starts_with('{') && a.contains("\"_$"));
+        (idx, obj)
+    } else if let Some(idx) = args.get(2).and_then(|a| a.parse::<i64>().ok()).filter(|&n| n >= 0) {
+        let obj = args
+            .get(1)
+            .copied()
+            .filter(|a| a.starts_with('{') && a.contains("\"_$"));
+        (idx, obj)
+    } else {
+        return None;
+    };
+
     let mut names = Vec::new();
-    if let Some(pos) = rest.find("_$EPDZVS") {
-        let after = &rest[pos..];
-        if let Some(arr) = after.find(":[") {
-            if arr < 40 {
-                let inner = &after[arr + 2..];
-                if let Some(end) = inner.find(']') {
-                    names = inner[..end]
+    if let Some(obj) = cap_obj {
+        let key_re = Regex::new(r#""_\$[A-Za-z0-9_]+"\s*:"#).ok()?;
+        if let Some(km) = key_re.find(obj) {
+            let after_colon = obj[km.end()..].trim_start();
+            if after_colon.starts_with('[') {
+                if let Some(arr) = comix_balanced_slice(after_colon, b'[', b']') {
+                    names = arr[1..arr.len() - 1]
                         .split(',')
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
                 }
-            }
-        }
-        if names.is_empty() && after.contains("Object.defineProperties") {
-            let name_re =
-                Regex::new(r#""value":([A-Za-z_$][\w$]*)|return ([A-Za-z_$][\w$]*)"#).ok()?;
-            // Only the defineProperties object, which ends at the captures close.
-            let limit = after.find("\"_$HAXcQ9\"").unwrap_or(after.len());
-            for c in name_re.captures_iter(&after[..limit]) {
-                if let Some(m) = c.get(1).or_else(|| c.get(2)) {
-                    names.push(m.as_str().to_string());
+            } else if let Some(rest) = after_colon.strip_prefix("Object.defineProperties") {
+                let rest = rest.trim_start();
+                if let Some(call_body) = comix_balanced_slice(rest, b'(', b')') {
+                    let name_re =
+                        Regex::new(r#""value":([A-Za-z_$][\w$]*)|return ([A-Za-z_$][\w$]*)"#).ok()?;
+                    for c in name_re.captures_iter(call_body) {
+                        if let Some(nm) = c.get(1).or_else(|| c.get(2)) {
+                            names.push(nm.as_str().to_string());
+                        }
+                    }
                 }
             }
         }
@@ -1295,13 +1403,14 @@ fn comix_function_segment<'a>(chunk: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn comix_var_vm_index(chunk: &str, name: &str) -> Option<i64> {
-    // `name=(()=>vmk...(this,<index>,` possibly after `var ` or a comma.
     let re = Regex::new(&format!(
-        r"(?:^|[,;])\s*(?:var\s+)?{}\s*=\s*\(\(\)\s*=>\s*[A-Za-z_$][\w$]*\(this,(\d+),",
+        r"(?:^|[,;])\s*(?:var\s+)?{}\s*=\s*\(\(\)\s*=>\s*",
         regex::escape(name)
     ))
     .ok()?;
-    re.captures(chunk)?[1].parse().ok()
+    let m = re.find(chunk)?;
+    let slice = &chunk[m.end()..usize::min(chunk.len(), m.end() + 4000)];
+    comix_vm_call(slice).map(|(idx, _)| idx)
 }
 
 enum ComixField {
@@ -1420,10 +1529,13 @@ fn comix_extract_key_static(chunk: &str) -> Result<ComixKey, String> {
     let fields = comix_data_fields(chunk, &data_object);
 
     // Max top-level VM index and the string pool / function tables.
-    let vm_re = Regex::new(r"[A-Za-z_$][\w$]*\(this,(\d+),").map_err(|e| e.to_string())?;
+    let vm_re = Regex::new(r"[A-Za-z_$][\w$]*\(this,").map_err(|e| e.to_string())?;
     let max_vm_index = vm_re
-        .captures_iter(chunk)
-        .filter_map(|c| c[1].parse::<i64>().ok())
+        .find_iter(chunk)
+        .filter_map(|m| {
+            comix_vm_call(&chunk[m.start()..usize::min(chunk.len(), m.start() + 2000)])
+                .map(|(idx, _)| idx)
+        })
         .max()
         .ok_or("فراخوانی VM در chunk مربوط به Comix پیدا نشد")?;
 
@@ -1798,36 +1910,7 @@ async fn comix_load_key(client: &Client, origin: &str, force: bool) -> Result<Co
     }
     let chunk = String::from_utf8_lossy(&secure.body).to_string();
     let key = comix_extract_key_static(&chunk).map_err(|err| {
-        let kid_pos = chunk.find("\"kid\"").or_else(|| chunk.find("'kid'"));
-        let kid_ctx = kid_pos
-            .map(|p| {
-                let s = p.saturating_sub(120);
-                let e = usize::min(chunk.len(), p + 280);
-                &chunk[s..e]
-            })
-            .unwrap_or("<missing>");
-        let mat_ctx = Regex::new(
-            r#"["']kid["']\s*:\s*["'][^"']+["']\s*,\s*["']material["']\s*:\s*([A-Za-z_$][\w$]*)"#,
-        )
-        .ok()
-        .and_then(|re| re.captures(&chunk))
-        .and_then(|c| comix_function_segment(&chunk, &c[1]))
-        .map(|seg| &seg[..usize::min(seg.len(), 1200)])
-        .unwrap_or("<missing>");
-        let this_hits: Vec<&str> = chunk
-            .match_indices("(this,")
-            .take(2)
-            .map(|(p, _)| {
-                let s = p.saturating_sub(30);
-                let e = usize::min(chunk.len(), p + 50);
-                &chunk[s..e]
-            })
-            .collect();
-        eprintln!(
-            "[ComixDiag] chunk={secure_name} len={} err={err} has_epdzvs={} this_hits={this_hits:?}\n[ComixDiag] kid_ctx={kid_ctx}\n[ComixDiag] mat_ctx={mat_ctx}",
-            chunk.len(),
-            chunk.contains("_$EPDZVS"),
-        );
+        eprintln!("[ComixDiag] chunk={secure_name} len={} err={err}", chunk.len());
         AppError::Other(err)
     })?;
     if let Ok(mut cache) = COMIX_KEY_CACHE.lock() {
@@ -12152,6 +12235,30 @@ mod tests {
             Some(("300".to_string(), false))
         );
         assert_eq!(comix_pick_chapter_id_from_items(&items, 999.0), None);
+    }
+
+    #[test]
+    fn test_comix_vm_call_old_and_new_formats() {
+        let new_def_props = r#"function e(){return vmy6_a17c1b(this,{"_$i3Tniv":Object.defineProperties({},{"0":{"value":b,"writable":!0,"enumerable":!0},"1":{"value":c,"writable":!0,"enumerable":!0},"2":{"get":function(){return d},"enumerable":!0,"set":function(y0){d=y0}}}),"_$MsRnm8":void 0,"_$FdZ2m5":void 0===b},4,arguments,void 0!==e?e:void 0,new.target,248,89,186)}"#;
+        assert_eq!(
+            comix_vm_call(new_def_props),
+            Some((4, vec!["b".to_string(), "c".to_string(), "d".to_string()]))
+        );
+
+        let new_arr = r#"function n(y0,y1,y2){return vmy6_a17c1b(this,{"_$i3Tniv":[l,m],"_$MsRnm8":void 0,"_$FdZ2m5":void 0===l},12,arguments,void 0!==n?n:void 0,new.target,248,89,186)}"#;
+        assert_eq!(
+            comix_vm_call(new_arr),
+            Some((12, vec!["l".to_string(), "m".to_string()]))
+        );
+
+        let var_snippet = r#"var g=(()=>vmy6_a17c1b(this,void 0,5,[],void 0,void 0,248,89,186))()"#;
+        assert_eq!(comix_var_vm_index(var_snippet, "g"), Some(5));
+
+        let old_arr = r#"function e(){return vmk(this,4,arguments,{"_$EPDZVS":[a,b],"_$HAXcQ9":!1})}"#;
+        assert_eq!(
+            comix_vm_call(old_arr),
+            Some((4, vec!["a".to_string(), "b".to_string()]))
+        );
     }
 
     #[test]
