@@ -1944,7 +1944,22 @@ code = code.replace(/export\s*\{([^}]*)\}\s*;?\s*$/g, (_, list) => {
 
 const loc = { href: origin + '/browse', origin, hostname, host: hostname, protocol: 'https:', pathname: '/browse', search: '', hash: '', port: '' };
 const sandbox = {
-  navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', language: 'en-US', languages: ['en-US', 'en'], platform: 'Win32' },
+  navigator: {
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    appCodeName: 'Mozilla',
+    appName: 'Netscape',
+    appVersion: '5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    product: 'Gecko',
+    vendor: 'Google Inc.',
+    language: 'en-US',
+    languages: ['en-US', 'en'],
+    platform: 'Win32',
+    webdriver: false,
+    cookieEnabled: true,
+    onLine: true,
+    hardwareConcurrency: 8,
+    maxTouchPoints: 0,
+  },
   location: loc,
   document: { cookie: '', location: loc, head: {}, body: {}, documentElement: {} },
   atob: globalThis.atob,
@@ -1970,17 +1985,25 @@ try {
   const msg = e && e.message ? String(e.message) : String(e);
   const name = e && e.name ? String(e.name) : 'Error';
   const rawStack = e && e.stack ? String(e.stack) : '';
-  const frames = rawStack.split('\n').filter((l) => l.trim().startsWith('at ')).slice(0, 6).map((l) => l.trim()).join(' | ');
+  const rawFrames = rawStack.split('\n').filter((l) => l.trim().startsWith('at ')).slice(0, 6).map((l) => l.trim());
+  const frames = rawFrames.join(' | ');
   const m = rawStack.match(/evalmachine\.<anonymous>:(\d+):(\d+)/);
   let snippet = '';
+  const lines = code.split('\n');
   if (m) {
     const col = Math.max(0, parseInt(m[2], 10) - 1);
-    const lines = code.split('\n');
     const line = lines[parseInt(m[1], 10) - 1] || '';
     snippet = line.slice(Math.max(0, col - 120), col + 120).replace(/\s+/g, ' ');
   }
+  let frame3 = '';
+  const m3 = rawFrames[2] ? rawFrames[2].match(/evalmachine\.<anonymous>:(\d+):(\d+)/) : null;
+  if (m3) {
+    const col3 = Math.max(0, parseInt(m3[2], 10) - 1);
+    const line3 = lines[parseInt(m3[1], 10) - 1] || '';
+    frame3 = line3.slice(Math.max(0, col3 - 100), col3 + 100).replace(/\s+/g, ' ');
+  }
   const tail = code.slice(-100).replace(/\s+/g, ' ');
-  process.stderr.write(`${name}: ${msg} | frames=${frames} | at=${snippet} | tail=${tail}`);
+  process.stderr.write(`${name}: ${msg} | frames=${frames} | at=${snippet} | f3=${frame3} | tail=${tail}`);
   process.exit(3);
 }
 
