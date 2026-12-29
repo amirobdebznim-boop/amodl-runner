@@ -1910,7 +1910,47 @@ async fn comix_load_key(client: &Client, origin: &str, force: bool) -> Result<Co
     }
     let chunk = String::from_utf8_lossy(&secure.body).to_string();
     let key = comix_extract_key_static(&chunk).map_err(|err| {
-        eprintln!("[ComixDiag] chunk={secure_name} len={} err={err}", chunk.len());
+        let rot_ctx = chunk
+            .find("parseInt(")
+            .map(|p| {
+                let s = p.saturating_sub(150);
+                let e = usize::min(chunk.len(), s + 900);
+                &chunk[s..e]
+            })
+            .unwrap_or("<missing>");
+        let shift_ctx = chunk
+            .find(".shift()")
+            .map(|p| {
+                let s = p.saturating_sub(150);
+                let e = usize::min(chunk.len(), s + 400);
+                &chunk[s..e]
+            })
+            .unwrap_or("<missing>");
+        let mut alphas = Vec::new();
+        if let Ok(re) = Regex::new(r#"["']([A-Za-z0-9+/]{64})["']"#) {
+            for c in re.captures_iter(&chunk) {
+                let s = &c[1];
+                let mut seen = [false; 128];
+                if s.bytes().all(|b| {
+                    let ok = !seen[b as usize];
+                    seen[b as usize] = true;
+                    ok
+                }) {
+                    alphas.push(s.to_string());
+                    if alphas.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "[ComixDiag] chunk={secure_name} len={} err={err}\n[ComixDiag] consts: perm641369={} strkey713405829={} flags4284820822={} alpha_same={}\n[ComixDiag] b64_alphas={alphas:?}\n[ComixDiag] rot_ctx={rot_ctx}\n[ComixDiag] shift_ctx={shift_ctx}",
+            chunk.len(),
+            chunk.contains("641369"),
+            chunk.contains("713405829"),
+            chunk.contains("4284820822"),
+            chunk.contains(COMIX_VM_ALPHA),
+        );
         AppError::Other(err)
     })?;
     if let Ok(mut cache) = COMIX_KEY_CACHE.lock() {
