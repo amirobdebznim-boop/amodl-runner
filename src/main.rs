@@ -427,6 +427,16 @@ fn is_comix_host(host: &str) -> bool {
     COMIX_HOSTS.iter().any(|d| host_matches(host, d))
 }
 
+fn comix_origin_for_host(host: &str) -> &'static str {
+    if host_matches(host, "comix.st") {
+        "https://comix.st"
+    } else if host_matches(host, "comix.ws") {
+        "https://comix.ws"
+    } else {
+        "https://comix.li"
+    }
+}
+
 /// Parses /title/{hid}[-slug]/{chapterId}[-chapter-n] on a Comix host.
 /// Returns (api_origin, hid, chapter_id); comix.to links are served from
 /// comix.li because comix.to only shows the domain-move page now.
@@ -440,14 +450,34 @@ fn parse_comix_chapter_url(chapter_url: &str) -> Option<(String, String, String)
         .expect("constant pattern");
     let path = parsed.path().to_lowercase();
     let caps = re.captures(&path)?;
-    let origin = if host_matches(&host, "comix.st") {
-        "https://comix.st"
-    } else if host_matches(&host, "comix.ws") {
-        "https://comix.ws"
-    } else {
-        "https://comix.li"
-    };
-    Some((origin.to_string(), caps[1].to_string(), caps[2].to_string()))
+    Some((
+        comix_origin_for_host(&host).to_string(),
+        caps[1].to_string(),
+        caps[2].to_string(),
+    ))
+}
+
+/// Parses /title/{hid}[-slug]/chapter-{num} on a Comix host (used when the
+/// worker cannot query the chapter list API itself).
+fn parse_comix_chapter_number_url(chapter_url: &str) -> Option<(String, String, f64)> {
+    let parsed = Url::parse(chapter_url).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    if !is_comix_host(&host) {
+        return None;
+    }
+    let re = Regex::new(r"^/title/([0-9a-z]{2,8})(?:-[^/]*)?/chapter-(\d+(?:\.\d+)?)/?$")
+        .expect("constant pattern");
+    let path = parsed.path().to_lowercase();
+    let caps = re.captures(&path)?;
+    let num: f64 = caps[2].parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    Some((
+        comix_origin_for_host(&host).to_string(),
+        caps[1].to_string(),
+        num,
+    ))
 }
 
 #[derive(Clone)]
@@ -1774,24 +1804,26 @@ async fn comix_load_key(client: &Client, origin: &str, force: bool) -> Result<Co
     Ok(key)
 }
 
-async fn extract_comix_pages(
+async fn comix_api_get(
     client: &Client,
-    chapter_url: &str,
-) -> Result<Vec<PageItem>, AppError> {
-    let (origin, hid, chapter_id) = parse_comix_chapter_url(chapter_url)
-        .ok_or_else(|| AppError::Other("لینک چپتر Comix معتبر نیست".to_string()))?;
-    let path = format!("/chapters/{chapter_id}");
-    let params = vec![
-        ("v".to_string(), "0".to_string()),
-        ("w".to_string(), "0".to_string()),
-    ];
-    let referer = format!("{origin}/title/{hid}");
+    origin: &str,
+    path: &str,
+    params: &[(String, String)],
+    referer: &str,
+) -> Result<Value, AppError> {
     let mut force = false;
     loop {
-        let key = comix_load_key(client, &origin, force).await?;
-        let token = comix_sign(&key, &path, &params);
-        let url = format!("{origin}/api/v1{path}?v=0&w=0&_={token}");
-        let res = comix_fetch(client, &url, &referer, true, 8 << 20).await?;
+        let key = comix_load_key(client, origin, force).await?;
+        let token = comix_sign(&key, path, params);
+        let mut all_params: Vec<(&str, &str)> = params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        all_params.push(("_", token.as_str()));
+        let url = Url::parse_with_params(&format!("{origin}/api/v1{path}"), &all_params)
+            .map_err(|e| AppError::Other(format!("آدرس API Comix معتبر نیست: {e}")))?
+            .to_string();
+        let res = comix_fetch(client, &url, referer, true, 8 << 20).await?;
         let enc = res
             .headers
             .get("x-enc")
@@ -1814,9 +1846,8 @@ async fn extract_comix_pages(
                     "نسخه رمزگذاری پاسخ Comix پشتیبانی نمی‌شود: x-enc {enc}"
                 )));
             };
-            let payload: Value = serde_json::from_slice(&plain)
-                .map_err(|e| AppError::Other(format!("پاسخ Comix JSON معتبر نیست: {e}")))?;
-            return comix_parse_pages(&payload, &hid);
+            return serde_json::from_slice(&plain)
+                .map_err(|e| AppError::Other(format!("پاسخ Comix JSON معتبر نیست: {e}")));
         }
         let code = serde_json::from_slice::<Value>(&res.body)
             .ok()
@@ -1859,6 +1890,149 @@ async fn extract_comix_pages(
             }
         )));
     }
+}
+
+fn comix_item_number(item: &Value) -> Option<f64> {
+    let raw = item
+        .get("number")
+        .or_else(|| item.get("chapterNumber"))
+        .or_else(|| item.get("num"))?;
+    let num = raw
+        .as_f64()
+        .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    (num.is_finite() && num >= 0.0).then_some(num)
+}
+
+fn comix_better_chapter(
+    best: Option<(String, bool)>,
+    cand_id: String,
+    cand_locked: bool,
+) -> (String, bool) {
+    let Some((prev_id, prev_locked)) = best else {
+        return (cand_id, cand_locked);
+    };
+    if prev_locked && !cand_locked {
+        (cand_id, cand_locked)
+    } else if prev_locked == cand_locked
+        && cand_id.parse::<u64>().unwrap_or(0) > prev_id.parse::<u64>().unwrap_or(0)
+    {
+        (cand_id, cand_locked)
+    } else {
+        (prev_id, prev_locked)
+    }
+}
+
+fn comix_pick_chapter_id_from_items(items: &[Value], target_num: f64) -> Option<(String, bool)> {
+    let mut best: Option<(String, bool)> = None;
+    for item in items {
+        let Some(id) = item.get("id").and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(|s| s.trim().to_string()))
+        }) else {
+            continue;
+        };
+        if id.is_empty() || id.len() > 12 || !id.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some(num) = comix_item_number(item) else {
+            continue;
+        };
+        if (num - target_num).abs() >= 1e-6 {
+            continue;
+        }
+        let is_locked = [
+            "isLocked",
+            "locked",
+            "isPaid",
+            "paid",
+            "isPremium",
+            "premium",
+        ]
+        .iter()
+        .any(|k| item.get(*k).and_then(|v| v.as_bool()).unwrap_or(false));
+        best = Some(comix_better_chapter(best, id, is_locked));
+    }
+    best
+}
+
+async fn comix_resolve_chapter_id(
+    client: &Client,
+    origin: &str,
+    hid: &str,
+    target_num: f64,
+) -> Result<String, AppError> {
+    let order = if target_num <= 25.0 { "asc" } else { "desc" };
+    let path = format!("/manga/{hid}/chapters");
+    let referer = format!("{origin}/title/{hid}");
+    let mut best: Option<(String, bool)> = None;
+    for page in 1..=30u32 {
+        let params = vec![
+            ("order[number]".to_string(), order.to_string()),
+            ("limit".to_string(), "100".to_string()),
+            ("page".to_string(), page.to_string()),
+        ];
+        let payload = comix_api_get(client, origin, &path, &params, &referer).await?;
+        let items = payload
+            .pointer("/result/items")
+            .or_else(|| payload.get("items"))
+            .or_else(|| payload.pointer("/result/chapters"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        if let Some((cand_id, cand_locked)) = comix_pick_chapter_id_from_items(items, target_num) {
+            best = Some(comix_better_chapter(best, cand_id, cand_locked));
+            if matches!(best, Some((_, false))) {
+                break;
+            }
+        }
+        let passed_target = best.is_some()
+            && items.iter().filter_map(comix_item_number).any(|n| {
+                if order == "asc" {
+                    n > target_num + 1e-6
+                } else {
+                    n < target_num - 1e-6
+                }
+            });
+        let meta = payload.pointer("/result/meta");
+        let has_next = meta
+            .and_then(|m| m.get("hasNext"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let last_page = meta
+            .and_then(|m| m.get("lastPage"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(page as u64);
+        if passed_target || !has_next || (page as u64) >= last_page || page >= 30 {
+            break;
+        }
+        // Pace page requests: rapid paging trips the site WAF captcha.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    best.map(|(id, _)| id)
+        .ok_or_else(|| AppError::Other(format!("چپتر {target_num} در Comix یافت نشد")))
+}
+
+async fn extract_comix_pages(
+    client: &Client,
+    chapter_url: &str,
+) -> Result<Vec<PageItem>, AppError> {
+    let (origin, hid, chapter_id) = if let Some(parsed) = parse_comix_chapter_url(chapter_url) {
+        parsed
+    } else if let Some((origin, hid, target_num)) = parse_comix_chapter_number_url(chapter_url) {
+        let id = comix_resolve_chapter_id(client, &origin, &hid, target_num).await?;
+        (origin, hid, id)
+    } else {
+        return Err(AppError::Other("لینک چپتر Comix معتبر نیست".to_string()));
+    };
+    let path = format!("/chapters/{chapter_id}");
+    let params = vec![
+        ("v".to_string(), "0".to_string()),
+        ("w".to_string(), "0".to_string()),
+    ];
+    let referer = format!("{origin}/title/{hid}");
+    let payload = comix_api_get(client, &origin, &path, &params, &referer).await?;
+    comix_parse_pages(&payload, &hid)
 }
 
 async fn extract_mangadex_pages(client: &Client, chapter_url: &str) -> Vec<PageItem> {
@@ -11905,6 +12079,47 @@ mod tests {
         assert!(!is_comix_host("evilcomix.li"));
         assert!(!is_comix_host("comix.li.evil.example"));
         assert!(parse_comix_chapter_url("https://comix.li/browse").is_none());
+    }
+
+    #[test]
+    fn test_comix_chapter_number_url_and_picker() {
+        assert_eq!(
+            parse_comix_chapter_number_url("https://comix.li/title/55x6l-im-a-mom/chapter-159"),
+            Some(("https://comix.li".to_string(), "55x6l".to_string(), 159.0))
+        );
+        assert_eq!(
+            parse_comix_chapter_number_url("https://comix.st/title/55x6l/chapter-159.5/"),
+            Some(("https://comix.st".to_string(), "55x6l".to_string(), 159.5))
+        );
+        assert_eq!(
+            parse_comix_chapter_number_url("https://comix.ws/title/55x6l-im-a-mom/chapter-0"),
+            Some(("https://comix.ws".to_string(), "55x6l".to_string(), 0.0))
+        );
+        assert_eq!(
+            parse_comix_chapter_number_url("https://comix.to/title/55x6l-im-a-mom/chapter-12"),
+            Some(("https://comix.li".to_string(), "55x6l".to_string(), 12.0))
+        );
+        assert!(parse_comix_chapter_number_url("https://comix.li/browse").is_none());
+        assert!(parse_comix_chapter_number_url(
+            "https://comix.li/title/n93ny-the-crown-ill-claim/7276751-chapter-0"
+        )
+        .is_none());
+
+        let items = vec![
+            serde_json::json!({ "id": 200, "number": 159, "isLocked": true }),
+            serde_json::json!({ "id": 100, "number": 159, "isLocked": false }),
+            serde_json::json!({ "id": 150, "number": 159, "isLocked": false }),
+            serde_json::json!({ "id": 300, "number": "159.5" }),
+        ];
+        assert_eq!(
+            comix_pick_chapter_id_from_items(&items, 159.0),
+            Some(("150".to_string(), false))
+        );
+        assert_eq!(
+            comix_pick_chapter_id_from_items(&items, 159.5),
+            Some(("300".to_string(), false))
+        );
+        assert_eq!(comix_pick_chapter_id_from_items(&items, 999.0), None);
     }
 
     #[test]
