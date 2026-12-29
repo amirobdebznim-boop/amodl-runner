@@ -1839,14 +1839,67 @@ async fn comix_fetch(
 static COMIX_KEY_CACHE: std::sync::Mutex<Option<(String, String, ComixKey, Instant)>> =
     std::sync::Mutex::new(None);
 
+const COMIX_KEY_TTL_SECS: u64 = 600;
+
+fn comix_disk_cache_path() -> std::path::PathBuf {
+    let dir = std::env::var_os("AMODL_CALLBACK_MARKER_DIR")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    dir.join("amodl_comix_key_cache.json")
+}
+
+fn comix_read_disk_key_from(path: &std::path::Path) -> Option<ComixKey> {
+    let data = std::fs::read(path).ok()?;
+    let val: Value = serde_json::from_slice(&data).ok()?;
+    let saved_at = val.get("saved_at").and_then(|v| v.as_u64())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if now.saturating_sub(saved_at) >= COMIX_KEY_TTL_SECS {
+        return None;
+    }
+    let kid = val.get("kid").and_then(|v| v.as_str())?.to_string();
+    let mat_b64 = val.get("material_b64").and_then(|v| v.as_str())?;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let material = STANDARD.decode(mat_b64).ok()?;
+    if kid.is_empty() || material.len() != COMIX_MATERIAL_SIZE {
+        return None;
+    }
+    Some(ComixKey { kid, material })
+}
+
+fn comix_write_disk_key_to(path: &std::path::Path, key: &ComixKey) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "kid": key.kid,
+        "material_b64": STANDARD.encode(&key.material),
+        "saved_at": now.as_secs(),
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let _ = std::fs::write(path, bytes);
+}
+
 async fn comix_load_key(client: &Client, origin: &str, force: bool) -> Result<ComixKey, AppError> {
     if !force {
         if let Ok(cache) = COMIX_KEY_CACHE.lock() {
-            if let Some((cached_origin, _, key, at)) = &*cache {
-                if cached_origin == origin && at.elapsed() < Duration::from_secs(600) {
+            if let Some((_, _, key, at)) = &*cache {
+                if at.elapsed() < Duration::from_secs(COMIX_KEY_TTL_SECS) {
                     return Ok(key.clone());
                 }
             }
+        }
+        if let Some(key) = comix_read_disk_key_from(&comix_disk_cache_path()) {
+            if let Ok(mut cache) = COMIX_KEY_CACHE.lock() {
+                *cache = Some((origin.to_string(), String::new(), key.clone(), Instant::now()));
+            }
+            return Ok(key);
         }
     }
     let browse = comix_fetch(client, &format!("{origin}/browse"), origin, false, 4 << 20).await?;
@@ -1919,6 +1972,7 @@ async fn comix_load_key(client: &Client, origin: &str, force: bool) -> Result<Co
             }
         },
     };
+    comix_write_disk_key_to(&comix_disk_cache_path(), &key);
     if let Ok(mut cache) = COMIX_KEY_CACHE.lock() {
         *cache = Some((origin.to_string(), secure_name, key.clone(), Instant::now()));
     }
@@ -2406,17 +2460,15 @@ async fn comix_resolve_chapter_id(
         .ok_or_else(|| AppError::Other(format!("چپتر {target_num} در Comix یافت نشد")))
 }
 
-async fn extract_comix_pages(
+async fn extract_comix_pages_on_origin(
     client: &Client,
-    chapter_url: &str,
+    origin: &str,
+    hid: &str,
+    chapter_id_or_num: Result<&str, f64>,
 ) -> Result<Vec<PageItem>, AppError> {
-    let (origin, hid, chapter_id) = if let Some(parsed) = parse_comix_chapter_url(chapter_url) {
-        parsed
-    } else if let Some((origin, hid, target_num)) = parse_comix_chapter_number_url(chapter_url) {
-        let id = comix_resolve_chapter_id(client, &origin, &hid, target_num).await?;
-        (origin, hid, id)
-    } else {
-        return Err(AppError::Other("لینک چپتر Comix معتبر نیست".to_string()));
+    let chapter_id = match chapter_id_or_num {
+        Ok(id) => id.to_string(),
+        Err(num) => comix_resolve_chapter_id(client, origin, hid, num).await?,
     };
     let path = format!("/chapters/{chapter_id}");
     let params = vec![
@@ -2424,8 +2476,47 @@ async fn extract_comix_pages(
         ("w".to_string(), "0".to_string()),
     ];
     let referer = format!("{origin}/title/{hid}");
-    let payload = comix_api_get(client, &origin, &path, &params, &referer).await?;
-    comix_parse_pages(&payload, &hid)
+    let payload = comix_api_get(client, origin, &path, &params, &referer).await?;
+    comix_parse_pages(&payload, hid)
+}
+
+async fn extract_comix_pages(
+    client: &Client,
+    chapter_url: &str,
+) -> Result<Vec<PageItem>, AppError> {
+    let (primary, hid, direct_id, target_num) =
+        if let Some((origin, hid, id)) = parse_comix_chapter_url(chapter_url) {
+            (origin, hid, Some(id), None)
+        } else if let Some((origin, hid, num)) = parse_comix_chapter_number_url(chapter_url) {
+            (origin, hid, None, Some(num))
+        } else {
+            return Err(AppError::Other("لینک چپتر Comix معتبر نیست".to_string()));
+        };
+
+    let mut origins = vec![primary.as_str()];
+    for mirror in ["https://comix.li", "https://comix.ws", "https://comix.st"] {
+        if !origins.contains(&mirror) {
+            origins.push(mirror);
+        }
+    }
+
+    let mut last_err = AppError::Other("دریافت صفحات Comix ناموفق بود".to_string());
+    for origin in origins {
+        let target = match (&direct_id, target_num) {
+            (Some(id), _) => Ok(id.as_str()),
+            (None, Some(num)) => Err(num),
+            (None, None) => unreachable!(),
+        };
+        match extract_comix_pages_on_origin(client, origin, &hid, target).await {
+            Ok(pages) => return Ok(pages),
+            Err(e @ AppError::CloudflareBlocked(_)) => {
+                eprintln!("[Comix] {origin} blocked ({e}); trying next mirror...");
+                last_err = e;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
 }
 
 async fn extract_mangadex_pages(client: &Client, chapter_url: &str) -> Vec<PageItem> {
@@ -12547,6 +12638,23 @@ mod tests {
             .expect("node vm should extract synthetic key");
         assert_eq!(key.kid, "tst");
         assert_eq!(key.material, vec![42u8; COMIX_MATERIAL_SIZE]);
+    }
+
+    #[test]
+    fn test_comix_disk_key_cache_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "amodl_comix_key_test_{}.json",
+            std::process::id()
+        ));
+        let key = ComixKey {
+            kid: "abc".to_string(),
+            material: vec![7u8; COMIX_MATERIAL_SIZE],
+        };
+        comix_write_disk_key_to(&path, &key);
+        let loaded = comix_read_disk_key_from(&path).expect("disk key cache should load");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.kid, "abc");
+        assert_eq!(loaded.material, vec![7u8; COMIX_MATERIAL_SIZE]);
     }
 
     #[test]
