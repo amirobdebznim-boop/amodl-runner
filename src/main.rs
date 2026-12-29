@@ -1942,18 +1942,17 @@ code = code.replace(/export\s*\{([^}]*)\}\s*;?\s*$/g, (_, list) => {
   return names.length ? `;__EXPORTS__.push(${names.join(',')});` : ';';
 });
 
-const loc = { href: origin + '/browse', origin, hostname, protocol: 'https:' };
+const loc = { href: origin + '/browse', origin, hostname, host: hostname, protocol: 'https:', pathname: '/browse', search: '', hash: '', port: '' };
 const sandbox = {
-  navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' },
+  navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', language: 'en-US', languages: ['en-US', 'en'], platform: 'Win32' },
   location: loc,
-  document: { cookie: '', location: loc },
+  document: { cookie: '', location: loc, head: {}, body: {}, documentElement: {} },
   atob: globalThis.atob,
   btoa: globalThis.btoa,
   TextEncoder: globalThis.TextEncoder,
   TextDecoder: globalThis.TextDecoder,
   URL: globalThis.URL,
   URLSearchParams: globalThis.URLSearchParams,
-  Uint8Array, Int8Array, Uint16Array, Uint32Array, Int32Array, ArrayBuffer, DataView,
   setTimeout: () => 0,
   clearTimeout: () => {},
   performance: { now: () => 0 },
@@ -1970,9 +1969,18 @@ try {
 } catch (e) {
   const msg = e && e.message ? String(e.message) : String(e);
   const name = e && e.name ? String(e.name) : 'Error';
-  const stackLine = (e && e.stack ? String(e.stack) : '').split('\n').slice(1, 3).map((s) => s.trim()).join(' | ');
-  const tail = code.slice(-120).replace(/\s+/g, ' ');
-  process.stderr.write(`${name}: ${msg} @ ${stackLine} | tail=${tail}`);
+  const rawStack = e && e.stack ? String(e.stack) : '';
+  const frames = rawStack.split('\n').filter((l) => l.trim().startsWith('at ')).slice(0, 6).map((l) => l.trim()).join(' | ');
+  const m = rawStack.match(/evalmachine\.<anonymous>:(\d+):(\d+)/);
+  let snippet = '';
+  if (m) {
+    const col = Math.max(0, parseInt(m[2], 10) - 1);
+    const lines = code.split('\n');
+    const line = lines[parseInt(m[1], 10) - 1] || '';
+    snippet = line.slice(Math.max(0, col - 120), col + 120).replace(/\s+/g, ' ');
+  }
+  const tail = code.slice(-100).replace(/\s+/g, ' ');
+  process.stderr.write(`${name}: ${msg} | frames=${frames} | at=${snippet} | tail=${tail}`);
   process.exit(3);
 }
 
@@ -1981,7 +1989,7 @@ function tryExtract(obj) {
   if (typeof obj.kid === 'string' && obj.kid.length > 0 && obj.material != null) {
     const raw = typeof obj.material === 'function' ? obj.material() : obj.material;
     if (raw == null) return null;
-    const buf = raw instanceof Uint8Array ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+    const buf = ArrayBuffer.isView(raw) ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
       : Array.isArray(raw) || typeof raw.length === 'number' ? Buffer.from(raw)
       : null;
     if (buf && buf.length === 1088) {
