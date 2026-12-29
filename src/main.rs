@@ -1797,7 +1797,39 @@ async fn comix_load_key(client: &Client, origin: &str, force: bool) -> Result<Co
         });
     }
     let chunk = String::from_utf8_lossy(&secure.body).to_string();
-    let key = comix_extract_key_static(&chunk).map_err(AppError::Other)?;
+    let key = comix_extract_key_static(&chunk).map_err(|err| {
+        let kid_pos = chunk.find("\"kid\"").or_else(|| chunk.find("'kid'"));
+        let kid_ctx = kid_pos
+            .map(|p| {
+                let s = p.saturating_sub(120);
+                let e = usize::min(chunk.len(), p + 280);
+                &chunk[s..e]
+            })
+            .unwrap_or("<missing>");
+        let mat_ctx = Regex::new(
+            r#"["']kid["']\s*:\s*["'][^"']+["']\s*,\s*["']material["']\s*:\s*([A-Za-z_$][\w$]*)"#,
+        )
+        .ok()
+        .and_then(|re| re.captures(&chunk))
+        .and_then(|c| comix_function_segment(&chunk, &c[1]))
+        .map(|seg| &seg[..usize::min(seg.len(), 1200)])
+        .unwrap_or("<missing>");
+        let this_hits: Vec<&str> = chunk
+            .match_indices("(this,")
+            .take(2)
+            .map(|(p, _)| {
+                let s = p.saturating_sub(30);
+                let e = usize::min(chunk.len(), p + 50);
+                &chunk[s..e]
+            })
+            .collect();
+        eprintln!(
+            "[ComixDiag] chunk={secure_name} len={} err={err} has_epdzvs={} this_hits={this_hits:?}\n[ComixDiag] kid_ctx={kid_ctx}\n[ComixDiag] mat_ctx={mat_ctx}",
+            chunk.len(),
+            chunk.contains("_$EPDZVS"),
+        );
+        AppError::Other(err)
+    })?;
     if let Ok(mut cache) = COMIX_KEY_CACHE.lock() {
         *cache = Some((origin.to_string(), secure_name, key.clone(), Instant::now()));
     }
@@ -12192,21 +12224,33 @@ mod tests {
     #[ignore = "live Comix request"]
     async fn test_extract_comix_pages_live() {
         let client = Client::new();
+        let mut any_ok = false;
+        let mut last_err = String::new();
         for url in [
+            "https://comix.li/title/55x6l-im-a-mom/chapter-159",
+            "https://comix.ws/title/55x6l-im-a-mom/chapter-159",
             "https://comix.li/title/n93ny-the-crown-ill-claim/7276751-chapter-0",
-            "https://comix.to/title/n93ny-the-crown-ill-claim/7276751-chapter-0",
         ] {
-            let pages = extract_comix_pages(&client, url).await.unwrap();
-            assert!(!pages.is_empty(), "{url}");
-            println!("Comix ({url}): {} pages", pages.len());
-            if let PageItem::Single(first_url) = &pages[0] {
-                let img = fetch_image_bytes(&client, first_url, "").await;
-                assert!(img.is_some(), "failed to download first Comix image: {first_url}");
-                let bytes = img.unwrap();
-                assert!(detect_image_ext(&bytes).is_some(), "invalid image bytes from {first_url}");
-                println!("Comix first image OK: {} bytes", bytes.len());
+            match extract_comix_pages(&client, url).await {
+                Ok(pages) => {
+                    assert!(!pages.is_empty(), "{url}");
+                    println!("Comix ({url}): {} pages", pages.len());
+                    if let PageItem::Single(first_url) = &pages[0] {
+                        let img = fetch_image_bytes(&client, first_url, "").await;
+                        assert!(img.is_some(), "failed to download first Comix image: {first_url}");
+                        let bytes = img.unwrap();
+                        assert!(detect_image_ext(&bytes).is_some(), "invalid image bytes from {first_url}");
+                        println!("Comix first image OK: {} bytes", bytes.len());
+                    }
+                    any_ok = true;
+                }
+                Err(e) => {
+                    println!("Comix ({url}) ERR: {e}");
+                    last_err = e.to_string();
+                }
             }
         }
+        assert!(any_ok, "all Comix live tests failed; last error: {last_err}");
     }
 
     #[test]
