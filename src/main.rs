@@ -1942,26 +1942,116 @@ code = code.replace(/export\s*\{([^}]*)\}\s*;?\s*$/g, (_, list) => {
   return names.length ? `;__EXPORTS__.push(${names.join(',')});` : ';';
 });
 
-const loc = { href: origin + '/browse', origin, hostname, host: hostname, protocol: 'https:', pathname: '/browse', search: '', hash: '', port: '' };
-const sandbox = {
-  navigator: {
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    appCodeName: 'Mozilla',
-    appName: 'Netscape',
-    appVersion: '5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    product: 'Gecko',
-    vendor: 'Google Inc.',
-    language: 'en-US',
-    languages: ['en-US', 'en'],
-    platform: 'Win32',
-    webdriver: false,
-    cookieEnabled: true,
-    onLine: true,
-    hardwareConcurrency: 8,
-    maxTouchPoints: 0,
+const loc = {
+  href: origin + '/browse',
+  origin,
+  hostname,
+  host: hostname,
+  protocol: 'https:',
+  pathname: '/browse',
+  search: '',
+  hash: '',
+  port: '',
+  toString() { return origin + '/browse'; },
+};
+const noop = () => {};
+const makeStorage = () => {
+  const m = new Map();
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => { m.set(String(k), String(v)); },
+    removeItem: (k) => { m.delete(String(k)); },
+    clear: () => { m.clear(); },
+    key: (i) => Array.from(m.keys())[i] ?? null,
+    get length() { return m.size; },
+  };
+};
+const makeElem = () => ({
+  style: {},
+  children: [],
+  setAttribute: noop,
+  getAttribute: () => null,
+  removeAttribute: noop,
+  appendChild: (c) => c,
+  removeChild: (c) => c,
+  addEventListener: noop,
+  removeEventListener: noop,
+  getContext: () => null,
+  toDataURL: () => '',
+  getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+  classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+});
+const missing = [];
+const trackMissing = (obj, label) => new Proxy(obj, {
+  get(t, p, r) {
+    if (typeof p === 'string' && !(p in t) && p !== 'then' && p !== 'toJSON') {
+      if (missing.length < 15) missing.push(`${label}.${p}`);
+    }
+    return Reflect.get(t, p, r);
   },
+});
+const navObj = trackMissing({
+  userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  appCodeName: 'Mozilla',
+  appName: 'Netscape',
+  appVersion: '5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  product: 'Gecko',
+  vendor: 'Google Inc.',
+  language: 'en-US',
+  languages: ['en-US', 'en'],
+  platform: 'Win32',
+  webdriver: false,
+  cookieEnabled: true,
+  onLine: true,
+  hardwareConcurrency: 8,
+  maxTouchPoints: 0,
+}, 'nav');
+const docObj = trackMissing({
+  cookie: '',
   location: loc,
-  document: { cookie: '', location: loc, head: {}, body: {}, documentElement: {} },
+  URL: loc.href,
+  documentURI: loc.href,
+  domain: hostname,
+  referrer: origin + '/',
+  readyState: 'complete',
+  hidden: false,
+  visibilityState: 'visible',
+  head: makeElem(),
+  body: makeElem(),
+  documentElement: makeElem(),
+  createElement: () => makeElem(),
+  createElementNS: () => makeElem(),
+  createTextNode: () => ({}),
+  getElementById: () => null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  getElementsByTagName: () => [],
+  getElementsByClassName: () => [],
+  addEventListener: noop,
+  removeEventListener: noop,
+  dispatchEvent: () => true,
+}, 'doc');
+const sandbox = {
+  navigator: navObj,
+  location: loc,
+  origin,
+  document: docObj,
+  screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 },
+  history: { length: 1, state: null, pushState: noop, replaceState: noop, back: noop, forward: noop, go: noop },
+  localStorage: makeStorage(),
+  sessionStorage: makeStorage(),
+  devicePixelRatio: 1,
+  innerWidth: 1920,
+  innerHeight: 1080,
+  outerWidth: 1920,
+  outerHeight: 1080,
+  matchMedia: () => ({ matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
+  getComputedStyle: () => ({ getPropertyValue: () => '' }),
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame: noop,
+  addEventListener: noop,
+  removeEventListener: noop,
+  dispatchEvent: () => true,
   atob: globalThis.atob,
   btoa: globalThis.btoa,
   TextEncoder: globalThis.TextEncoder,
@@ -1969,9 +2059,13 @@ const sandbox = {
   URL: globalThis.URL,
   URLSearchParams: globalThis.URLSearchParams,
   setTimeout: () => 0,
-  clearTimeout: () => {},
-  performance: { now: () => 0 },
-  console: { log() {}, warn() {}, error() {} },
+  clearTimeout: noop,
+  setInterval: () => 0,
+  clearInterval: noop,
+  queueMicrotask: noop,
+  performance: { now: () => 0, timeOrigin: 0 },
+  crypto: { getRandomValues: (a) => { for (let i = 0; i < a.length; i++) a[i] = (i * 31) & 0xff; return a; } },
+  console: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
   __EXPORTS__: [],
 };
 sandbox.window = sandbox;
@@ -1995,15 +2089,7 @@ try {
     const line = lines[parseInt(m[1], 10) - 1] || '';
     snippet = line.slice(Math.max(0, col - 120), col + 120).replace(/\s+/g, ' ');
   }
-  let frame3 = '';
-  const m3 = rawFrames[2] ? rawFrames[2].match(/evalmachine\.<anonymous>:(\d+):(\d+)/) : null;
-  if (m3) {
-    const col3 = Math.max(0, parseInt(m3[2], 10) - 1);
-    const line3 = lines[parseInt(m3[1], 10) - 1] || '';
-    frame3 = line3.slice(Math.max(0, col3 - 100), col3 + 100).replace(/\s+/g, ' ');
-  }
-  const tail = code.slice(-100).replace(/\s+/g, ' ');
-  process.stderr.write(`${name}: ${msg} | frames=${frames} | at=${snippet} | f3=${frame3} | tail=${tail}`);
+  process.stderr.write(`${name}: ${msg} | missing=${missing.join(',')} | frames=${frames} | at=${snippet}`);
   process.exit(3);
 }
 
