@@ -1934,14 +1934,13 @@ let code = String(input.chunk || '');
 const origin = String(input.origin || 'https://comix.li');
 const hostname = new URL(origin).hostname;
 
-code = code.replace(/export\s*\{([^}]*)\}\s*;?/g, (_, list) => {
+code = code.replace(/export\s*\{([^}]*)\}\s*;?\s*$/g, (_, list) => {
   const names = list
     .split(',')
     .map((p) => p.trim().split(/\s+as\s+/i)[0].trim())
     .filter((n) => /^[A-Za-z_$][\w$]*$/.test(n));
   return names.length ? `;__EXPORTS__.push(${names.join(',')});` : ';';
 });
-code = code.replace(/export\s+default\s+/g, ';__EXPORTS__.push(');
 
 const loc = { href: origin + '/browse', origin, hostname, protocol: 'https:' };
 const sandbox = {
@@ -1952,6 +1951,8 @@ const sandbox = {
   btoa: globalThis.btoa,
   TextEncoder: globalThis.TextEncoder,
   TextDecoder: globalThis.TextDecoder,
+  URL: globalThis.URL,
+  URLSearchParams: globalThis.URLSearchParams,
   Uint8Array, Int8Array, Uint16Array, Uint32Array, Int32Array, ArrayBuffer, DataView,
   setTimeout: () => 0,
   clearTimeout: () => {},
@@ -1964,7 +1965,16 @@ sandbox.self = sandbox;
 sandbox.globalThis = sandbox;
 
 const ctx = vm.createContext(sandbox);
-vm.runInContext(code, ctx, { timeout: 3000 });
+try {
+  vm.runInContext(code, ctx, { timeout: 3000 });
+} catch (e) {
+  const msg = e && e.message ? String(e.message) : String(e);
+  const name = e && e.name ? String(e.name) : 'Error';
+  const stackLine = (e && e.stack ? String(e.stack) : '').split('\n').slice(1, 3).map((s) => s.trim()).join(' | ');
+  const tail = code.slice(-120).replace(/\s+/g, ' ');
+  process.stderr.write(`${name}: ${msg} @ ${stackLine} | tail=${tail}`);
+  process.exit(3);
+}
 
 function tryExtract(obj) {
   if (!obj || typeof obj !== 'object') return null;
