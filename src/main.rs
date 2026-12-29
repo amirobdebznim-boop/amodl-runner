@@ -1909,54 +1909,165 @@ async fn comix_load_key(client: &Client, origin: &str, force: bool) -> Result<Co
         });
     }
     let chunk = String::from_utf8_lossy(&secure.body).to_string();
-    let key = comix_extract_key_static(&chunk).map_err(|err| {
-        let rot_ctx = chunk
-            .find("parseInt(")
-            .map(|p| {
-                let s = p.saturating_sub(150);
-                let e = usize::min(chunk.len(), s + 900);
-                &chunk[s..e]
-            })
-            .unwrap_or("<missing>");
-        let shift_ctx = chunk
-            .find(".shift()")
-            .map(|p| {
-                let s = p.saturating_sub(150);
-                let e = usize::min(chunk.len(), s + 400);
-                &chunk[s..e]
-            })
-            .unwrap_or("<missing>");
-        let mut alphas = Vec::new();
-        if let Ok(re) = Regex::new(r#"["']([A-Za-z0-9+/]{64})["']"#) {
-            for c in re.captures_iter(&chunk) {
-                let s = &c[1];
-                let mut seen = [false; 128];
-                if s.bytes().all(|b| {
-                    let ok = !seen[b as usize];
-                    seen[b as usize] = true;
-                    ok
-                }) {
-                    alphas.push(s.to_string());
-                    if alphas.len() >= 3 {
-                        break;
-                    }
-                }
+    let key = match comix_extract_key_static(&chunk) {
+        Ok(k) => k,
+        Err(static_err) => match comix_extract_key_via_node_vm(&chunk, origin).await {
+            Ok(k) => k,
+            Err(vm_err) => {
+                eprintln!("[ComixDiag] chunk={secure_name} static_err={static_err} vm_err={vm_err}");
+                return Err(AppError::Other(vm_err));
             }
-        }
-        eprintln!(
-            "[ComixDiag] chunk={secure_name} len={} err={err}\n[ComixDiag] consts: perm641369={} strkey713405829={} flags4284820822={} alpha_same={}\n[ComixDiag] b64_alphas={alphas:?}\n[ComixDiag] rot_ctx={rot_ctx}\n[ComixDiag] shift_ctx={shift_ctx}",
-            chunk.len(),
-            chunk.contains("641369"),
-            chunk.contains("713405829"),
-            chunk.contains("4284820822"),
-            chunk.contains(COMIX_VM_ALPHA),
-        );
-        AppError::Other(err)
-    })?;
+        },
+    };
     if let Ok(mut cache) = COMIX_KEY_CACHE.lock() {
         *cache = Some((origin.to_string(), secure_name, key.clone(), Instant::now()));
     }
     Ok(key)
+}
+
+async fn comix_extract_key_via_node_vm(chunk: &str, origin: &str) -> Result<ComixKey, String> {
+    const HARNESS_JS: &str = r#"
+const fs = require('fs');
+const vm = require('vm');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+let code = String(input.chunk || '');
+const origin = String(input.origin || 'https://comix.li');
+const hostname = new URL(origin).hostname;
+
+code = code.replace(/export\s*\{([^}]*)\}\s*;?/g, (_, list) => {
+  const names = list
+    .split(',')
+    .map((p) => p.trim().split(/\s+as\s+/i)[0].trim())
+    .filter((n) => /^[A-Za-z_$][\w$]*$/.test(n));
+  return names.length ? `;__EXPORTS__.push(${names.join(',')});` : ';';
+});
+code = code.replace(/export\s+default\s+/g, ';__EXPORTS__.push(');
+
+const loc = { href: origin + '/browse', origin, hostname, protocol: 'https:' };
+const sandbox = {
+  navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' },
+  location: loc,
+  document: { cookie: '', location: loc },
+  atob: globalThis.atob,
+  btoa: globalThis.btoa,
+  TextEncoder: globalThis.TextEncoder,
+  TextDecoder: globalThis.TextDecoder,
+  Uint8Array, Int8Array, Uint16Array, Uint32Array, Int32Array, ArrayBuffer, DataView,
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  performance: { now: () => 0 },
+  console: { log() {}, warn() {}, error() {} },
+  __EXPORTS__: [],
+};
+sandbox.window = sandbox;
+sandbox.self = sandbox;
+sandbox.globalThis = sandbox;
+
+const ctx = vm.createContext(sandbox);
+vm.runInContext(code, ctx, { timeout: 3000 });
+
+function tryExtract(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  if (typeof obj.kid === 'string' && obj.kid.length > 0 && obj.material != null) {
+    const raw = typeof obj.material === 'function' ? obj.material() : obj.material;
+    if (raw == null) return null;
+    const buf = raw instanceof Uint8Array ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+      : Array.isArray(raw) || typeof raw.length === 'number' ? Buffer.from(raw)
+      : null;
+    if (buf && buf.length === 1088) {
+      return { kid: obj.kid, material_b64: buf.toString('base64') };
+    }
+  }
+  return null;
+}
+
+const candidates = [];
+for (const e of sandbox.__EXPORTS__) candidates.push(e);
+for (const k of Object.keys(sandbox)) {
+  if (k === 'window' || k === 'self' || k === 'globalThis' || k === '__EXPORTS__') continue;
+  candidates.push(sandbox[k]);
+}
+for (const c of candidates) {
+  try {
+    const direct = tryExtract(c);
+    if (direct) {
+      process.stdout.write(JSON.stringify(direct));
+      process.exit(0);
+    }
+    if (c && typeof c === 'object' && !ArrayBuffer.isView(c)) {
+      for (const k of Object.keys(c)) {
+        const nested = tryExtract(c[k]);
+        if (nested) {
+          process.stdout.write(JSON.stringify(nested));
+          process.exit(0);
+        }
+      }
+    }
+  } catch {}
+}
+process.stderr.write('no valid (kid, 1088-byte material) found in sandbox');
+process.exit(2);
+"#;
+
+    let mut child = Command::new("node")
+        .args(["-e", HARNESS_JS])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("راه‌اندازی Node VM برای Comix ناموفق بود: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let payload = serde_json::json!({ "chunk": chunk, "origin": origin });
+        let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|e| format!("ارسال chunk به Node VM ناموفق بود: {e}"))?;
+        let _ = stdin.flush().await;
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .map_err(|_| "اجرای Node VM برای Comix تایم‌اوت شد".to_string())?
+        .map_err(|e| format!("خواندن خروجی Node VM برای Comix ناموفق بود: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return Err(format!(
+            "استخراج کلید Comix با Node VM ناموفق بود: {}",
+            if msg.is_empty() { "unknown error" } else { msg }
+        ));
+    }
+
+    let parsed: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("خروجی JSON از Node VM معتبر نیست: {e}"))?;
+    let kid = parsed
+        .get("kid")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or("kid در خروجی Node VM نامعتبر است")?
+        .to_string();
+    let mat_b64 = parsed
+        .get("material_b64")
+        .and_then(|v| v.as_str())
+        .ok_or("material_b64 در خروجی Node VM پیدا نشد")?;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let material = STANDARD
+        .decode(mat_b64)
+        .map_err(|e| format!("decode کلید Comix ناموفق بود: {e}"))?;
+    if material.len() != COMIX_MATERIAL_SIZE {
+        return Err(format!(
+            "طول کلید Comix نامعتبر است: {}",
+            material.len()
+        ));
+    }
+    Ok(ComixKey { kid, material })
 }
 
 async fn comix_api_get(
@@ -12299,6 +12410,16 @@ mod tests {
             comix_vm_call(old_arr),
             Some((4, vec!["a".to_string(), "b".to_string()]))
         );
+    }
+
+    #[tokio::test]
+    async fn test_comix_extract_key_via_node_vm() {
+        let synthetic = r#"var f={kid:"tst",material:function(){return new Uint8Array(1088).fill(42);}};export{f as a};"#;
+        let key = comix_extract_key_via_node_vm(synthetic, "https://comix.li")
+            .await
+            .expect("node vm should extract synthetic key");
+        assert_eq!(key.kid, "tst");
+        assert_eq!(key.material, vec![42u8; COMIX_MATERIAL_SIZE]);
     }
 
     #[test]
