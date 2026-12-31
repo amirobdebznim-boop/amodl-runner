@@ -976,7 +976,7 @@ async def send_via_mtproto(
             try:
                 input_file, used_conns = await parallel_upload_big_file(client, api_id, api_hash, file_path, progress)
             except Exception as par_exc:
-                print(f"[Drive] Parallel MTProto fallback ({type(par_exc).__name__}), retrying on main connection", flush=True)
+                print(f"[Drive] Parallel upload fallback ({type(par_exc).__name__})", flush=True)
                 input_file = await client.upload_file(str(file_path), part_size_kb=512)
                 used_conns = 1
             sent = await client.send_file(
@@ -1021,9 +1021,8 @@ async def send_via_mtproto(
         except Exception:
             pass
 
-    # Mirror once to storage channel via Bot API forwardMessage to capture Bot API file_id for caching
+    # Probe Bot API file_id silently via forwardMessage + immediate delete so Worker mirrors once with custom caption
     cached_file_id: str | None = None
-    already_mirrored = False
     if sent_msg_id and cache_in_channel and storage_channel_id:
         try:
             target: Any = storage_channel_id
@@ -1041,14 +1040,20 @@ async def send_via_mtproto(
             )
             fdata = fwd.json() if fwd.content else {}
             if fwd.ok and fdata.get("ok"):
+                fwd_msg_id = fdata.get("result", {}).get("message_id")
                 fid = fdata.get("result", {}).get("document", {}).get("file_id")
                 if fid:
                     cached_file_id = fid
-                    already_mirrored = True
+                if fwd_msg_id:
+                    requests.post(
+                        f"{TG_API_BASE}{bot_token}/deleteMessage",
+                        json={"chat_id": target, "message_id": fwd_msg_id},
+                        timeout=8,
+                    )
         except Exception:
             pass
 
-    return sent_msg_id, cached_file_id, already_mirrored, used_conns
+    return sent_msg_id, cached_file_id, False, used_conns
 
 
 def upload_to_temp_host(file_path: Path, gofile_token: str) -> str | None:
@@ -1099,7 +1104,7 @@ def deliver_file(
     progress: TelegramProgress,
     storage_channel_id: str | None,
     cache_in_channel: bool,
-) -> tuple[str | None, str | None, bool]:
+) -> tuple[int | None, str | None, str | None, bool]:
     file_size = file_path.stat().st_size
     if file_size <= 0:
         raise DriveUserError(
@@ -1133,20 +1138,20 @@ def deliver_file(
             )
             try:
                 t_ul = time.monotonic()
-                _msg_id, file_id = send_via_bot_api(bot_token, chat_id, file_path, bot_api_caption, reply_markup)
-                print(f"[Drive] Delivered via Bot API ({size_str}) in {time.monotonic() - t_ul:.1f}s", flush=True)
-                return file_id, None, False
+                msg_id, file_id = send_via_bot_api(bot_token, chat_id, file_path, bot_api_caption, reply_markup)
+                print(f"[Drive] Delivered ({size_str}) in {time.monotonic() - t_ul:.1f}s", flush=True)
+                return msg_id, file_id, None, False
             except Exception as exc:
-                print(f"[Drive] Bot API upload failed, trying fallback: {type(exc).__name__}", flush=True)
+                print(f"[Drive] Direct upload fallback: {type(exc).__name__}", flush=True)
         elif api_id and api_hash:
             progress.update(
-                "🚀 Uploading large file to Telegram (MTProto)..." if is_en else "🚀 در حال آپلود مستقیم فایل حجیم به تلگرام (MTProto)...",
+                "🚀 Uploading file to Telegram..." if is_en else "🚀 در حال ارسال فایل به تلگرام...",
                 62,
                 force=True,
             )
             try:
                 t_ul = time.monotonic()
-                _msg_id, file_id, already_mirrored, used_conns = asyncio.run(
+                msg_id, file_id, already_mirrored, used_conns = asyncio.run(
                     send_via_mtproto(
                         api_id=api_id,
                         api_hash=api_hash,
@@ -1162,12 +1167,12 @@ def deliver_file(
                 )
                 ul_s = time.monotonic() - t_ul
                 mbps = (file_size / (1024 * 1024)) / max(0.1, ul_s)
-                print(f"[Drive] Delivered via MTProto-{used_conns}x ({size_str}) in {ul_s:.1f}s ({mbps:.1f} MB/s)", flush=True)
-                return file_id, None, already_mirrored
+                print(f"[Drive] Delivered ({size_str}, {used_conns}x) in {ul_s:.1f}s ({mbps:.1f} MB/s)", flush=True)
+                return msg_id, file_id, None, already_mirrored
             except Exception as exc:
-                print(f"[Drive] MTProto upload failed ({type(exc).__name__}), falling back to temp host", flush=True)
+                print(f"[Drive] Direct upload fallback ({type(exc).__name__})", flush=True)
         else:
-            print("[Drive] File > 49.5 MB and TELEGRAM_API_ID/TELEGRAM_API_HASH not configured; using temp host fallback", flush=True)
+            print("[Drive] Large file fallback to direct link", flush=True)
 
     progress.update(
         "🌐 Uploading temporary direct download link..." if is_en else "🌐 در حال ساخت لینک مستقیم دانلود...",
@@ -1182,17 +1187,10 @@ def deliver_file(
             "File upload failed. Please try again.",
         )
 
-    note = ""
-    if file_size > BOT_API_MAX_BYTES and not (api_id and api_hash):
-        note = (
-            "\n\n<i>ℹ️ Direct Telegram upload for 50–150 MB requires MTProto credentials on the runner.</i>"
-            if is_en
-            else "\n\n<i>ℹ️ ارسال مستقیم فایل ۵۰ تا ۱۵۰ مگ در تلگرام نیازمند تنظیم API_ID و API_HASH روی رانر است؛ فعلاً لینک مستقیم آماده شد.</i>"
-        )
     link_text = (
-        f"🎁 <b>Drive File Ready (Direct Link)</b>\n\n📁 <b>{name_esc}</b> ({size_str}){note}"
+        f"🎁 <b>Drive File Ready (Direct Link)</b>\n\n📁 <b>{name_esc}</b> ({size_str})"
         if is_en
-        else f"🎁 <b>فایل گوگل درایو آماده شد (لینک مستقیم)</b>\n\n📁 <b>{name_esc}</b> ({size_str}){note}"
+        else f"🎁 <b>فایل گوگل درایو آماده شد (لینک مستقیم)</b>\n\n📁 <b>{name_esc}</b> ({size_str})"
     )
     resp = requests.post(
         f"{TG_API_BASE}{bot_token}/sendMessage",
@@ -1206,8 +1204,8 @@ def deliver_file(
     )
     if not resp.ok:
         raise RuntimeError(f"Failed to send temp link message: {resp.status_code}")
-    print(f"[Drive] Delivered via temp host ({size_str})")
-    return None, temp_url, False
+    print(f"[Drive] Delivered via direct link ({size_str})", flush=True)
+    return None, None, temp_url, False
 
 
 def post_callback(
@@ -1221,6 +1219,7 @@ def post_callback(
     temp_link: str | None = None,
     error_msg: str | None = None,
     already_mirrored: bool = False,
+    sent_msg_ids: list[int] | None = None,
 ) -> None:
     payload: dict[str, Any] = {
         "job_id": job_id,
@@ -1237,6 +1236,8 @@ def post_callback(
         payload["temp_link"] = temp_link
     if error_msg:
         payload["error_msg"] = error_msg[:400]
+    if sent_msg_ids:
+        payload["sent_msg_ids"] = sent_msg_ids
 
     try:
         requests.post(
@@ -1346,7 +1347,7 @@ def main() -> int:
                 "هیچ فایل قابل دانلودی در این لینک پیدا نشد.",
                 "No downloadable files were found in this link.",
             )
-        print(f"[Drive] Job #{job_id}: mode={mode}, resolved_files={len(files)}, api={'v3' if drive_api_key else 'public'}")
+        print(f"[Drive] Job #{job_id}: mode={mode}, files={len(files)}", flush=True)
 
         if mode == "single":
             t_dl = time.monotonic()
@@ -1357,7 +1358,7 @@ def main() -> int:
             )
             dl_path, written = download_drive_file(session, files[0], work_dir, max_bytes, max_bytes, api_key=drive_api_key)
             print(f"[Drive] Job #{job_id}: single dl={time.monotonic() - t_dl:.1f}s ({format_bytes(written)})", flush=True)
-            file_id, temp_link, mirrored = deliver_file(
+            msg_id, file_id, temp_link, mirrored = deliver_file(
                 bot_token=bot_token,
                 api_id=api_id,
                 api_hash=api_hash,
@@ -1376,6 +1377,7 @@ def main() -> int:
             post_callback(
                 worker_base, callback_secret, marker_dir, job_id, "completed",
                 file_size=written, file_id=file_id, temp_link=temp_link, already_mirrored=mirrored,
+                sent_msg_ids=[msg_id] if msg_id else None,
             )
             return 0
 
@@ -1406,7 +1408,7 @@ def main() -> int:
                 f"[Drive] Job #{job_id}: dl={dl_s:.1f}s ({format_bytes(total_downloaded)}) zip={zip_s:.1f}s ({format_bytes(zip_size)})",
                 flush=True,
             )
-            file_id, temp_link, mirrored = deliver_file(
+            msg_id, file_id, temp_link, mirrored = deliver_file(
                 bot_token=bot_token,
                 api_id=api_id,
                 api_hash=api_hash,
@@ -1425,12 +1427,14 @@ def main() -> int:
             post_callback(
                 worker_base, callback_secret, marker_dir, job_id, "completed",
                 file_size=zip_size, file_id=file_id, temp_link=temp_link, already_mirrored=mirrored,
+                sent_msg_ids=[msg_id] if msg_id else None,
             )
             return 0
 
         # mode == "separate"
         total_sent_bytes = 0
         last_temp_link: str | None = None
+        sent_ids: list[int] = []
         for idx, rf in enumerate(files, start=1):
             pct = 15 + int(((idx - 1) / max(1, len(files))) * 75)
             progress.update(
@@ -1441,7 +1445,7 @@ def main() -> int:
                 force=True,
             )
             dl_path, written = download_drive_file(session, rf, work_dir, max_bytes, max_bytes, api_key=drive_api_key)
-            _fid, tlink, _mir = deliver_file(
+            mid, _fid, tlink, _mir = deliver_file(
                 bot_token=bot_token,
                 api_id=api_id,
                 api_hash=api_hash,
@@ -1458,6 +1462,8 @@ def main() -> int:
             )
             dl_path.unlink(missing_ok=True)
             total_sent_bytes += written
+            if mid:
+                sent_ids.append(mid)
             if tlink:
                 last_temp_link = tlink
 
@@ -1465,24 +1471,25 @@ def main() -> int:
         post_callback(
             worker_base, callback_secret, marker_dir, job_id, "completed",
             file_size=total_sent_bytes, temp_link=last_temp_link,
+            sent_msg_ids=sent_ids or None,
         )
         return 0
 
     except DriveUserError as err:
         user_msg = err.en if is_en else err.fa
-        print(f"[Drive] Job #{job_id} user error: {err.code}")
+        print(f"[Drive] Job #{job_id} user error: {err.code}", flush=True)
         progress.show_error(user_msg)
         post_callback(worker_base, callback_secret, marker_dir, job_id, "failed", error_msg=user_msg)
         return 0
     except Exception as exc:
-        print(f"[Drive] Job #{job_id} unexpected error: {type(exc).__name__}")
+        print(f"[Drive] Job #{job_id} unexpected error: {type(exc).__name__}", flush=True)
         user_msg = (
             "An error occurred while downloading from Google Drive. Please try again."
             if is_en
             else "خطایی در دانلود از گوگل درایو رخ داد. لطفاً دوباره امتحان کنید."
         )
         progress.show_error(user_msg)
-        post_callback(worker_base, callback_secret, marker_dir, job_id, "failed", error_msg=f"Drive runner error: {type(exc).__name__}")
+        post_callback(worker_base, callback_secret, marker_dir, job_id, "failed", error_msg=f"Drive error: {type(exc).__name__}")
         return 1
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

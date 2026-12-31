@@ -27,7 +27,7 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'scripts/requirements-drive.txt'
 
-      - name: Install Drive & MTProto dependencies
+      - name: Install dependencies
         run: pip install -r scripts/requirements-drive.txt
 
       - name: Run Google Drive downloader
@@ -58,5 +58,5 @@ jobs:
             curl -s -X POST "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/download-callback" \
               -H "Content-Type: application/json" \
               -H "Authorization: Bearer $AUTH_TOKEN" \
-              -d "{\"job_id\": $DRIVE_JOB_ID, \"status\": \"failed\", \"error_msg\": \"خطا در اجرای رانر گوگل درایو (Workflow Failure)\"}" || true
+              -d "{\"job_id\": $DRIVE_JOB_ID, \"status\": \"failed\", \"error_msg\": \"خطا در دانلود فایل از گوگل درایو\"}" || true
           fi
