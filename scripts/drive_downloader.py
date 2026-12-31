@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """
-AmoDL Google Drive Downloader & Telegram Uploader (Zero Drive API Key).
+AmoDL Google Drive Downloader & Telegram Uploader.
 - Downloads public files and folders (recursively for ZIP mode) up to 150 MB.
-- Delivers <= 49.5 MB via Telegram Bot API sendDocument.
-- Delivers 49.5–150 MB directly to Telegram via MTProto (Telethon + cryptg, receive_updates=False).
-- Falls back to Gofile / Litterbox direct links if MTProto credentials are not configured or fail.
+- Always delivers directly as a Telegram file (Bot API <= 49.5 MB with retry, plus direct MTProto backup / 49.5–150 MB).
 - Never prints private Drive links, filenames, or chat IDs into public GitHub Actions logs.
 """
 
@@ -1074,55 +1072,19 @@ async def send_via_mtproto(
     return sent_msg_id, cached_file_id, False, used_conns
 
 
-def upload_to_temp_host(file_path: Path, gofile_token: str) -> str | None:
-    headers = {"Authorization": f"Bearer {gofile_token.strip()}"} if gofile_token.strip() else {}
-    for _ in range(2):
-        try:
-            with file_path.open("rb") as fh:
-                resp = requests.post(
-                    "https://upload.gofile.io/uploadfile",
-                    headers=headers,
-                    files={"file": (file_path.name, fh, "application/octet-stream")},
-                    timeout=(15, 180),
-                )
-            if resp.ok:
-                data = resp.json()
-                if data.get("status") == "ok":
-                    page = data.get("data", {}).get("downloadPage")
-                    if isinstance(page, str) and page.startswith("https://"):
-                        return page
-        except Exception:
-            pass
-    try:
-        with file_path.open("rb") as fh:
-            resp = requests.post(
-                "https://litterbox.catbox.moe/resources/internals/api.php",
-                data={"reqtype": "fileupload", "time": "12h"},
-                files={"fileToUpload": (file_path.name, fh, "application/octet-stream")},
-                timeout=(15, 180),
-            )
-        if resp.ok and resp.text.strip().startswith("https://"):
-            return resp.text.strip()
-    except Exception:
-        pass
-    return None
-
-
 def deliver_file(
     bot_token: str,
     api_id: int | None,
     api_hash: str,
-    gofile_token: str,
     chat_id: int,
     job_id: int,
     file_path: Path,
     display_name: str,
-    delivery_mode: str,
     is_en: bool,
     progress: TelegramProgress,
     storage_channel_id: str | None,
     cache_in_channel: bool,
-) -> tuple[int | None, str | None, str | None, bool]:
+) -> tuple[int | None, str | None, bool]:
     file_size = file_path.stat().st_size
     if file_size <= 0:
         raise DriveUserError(
@@ -1147,28 +1109,28 @@ def deliver_file(
         else f"🎁 <b>فایل گوگل درایو آماده شد!</b>\n\n📁 <b>{name_esc}</b> ({size_str})"
     )
 
-    if delivery_mode != "link_only":
-        if file_size <= BOT_API_MAX_BYTES:
-            progress.update(
-                "🚀 Sending file to Telegram..." if is_en else "🚀 در حال ارسال فایل به تلگرام...",
-                80,
-                force=True,
-            )
-            try:
-                t_ul = time.monotonic()
-                msg_id, file_id = send_via_bot_api(bot_token, chat_id, file_path, bot_api_caption, reply_markup)
-                print(f"[Drive] Delivered ({size_str}) in {time.monotonic() - t_ul:.1f}s", flush=True)
-                return msg_id, file_id, None, False
-            except Exception as exc:
-                print(f"[Drive] Primary upload failed ({type(exc).__name__}), trying backup upload", flush=True)
+    if file_size <= BOT_API_MAX_BYTES:
+        progress.update(
+            "🚀 Sending file to Telegram..." if is_en else "🚀 در حال ارسال فایل به تلگرام...",
+            80,
+            force=True,
+        )
+        try:
+            t_ul = time.monotonic()
+            msg_id, file_id = send_via_bot_api(bot_token, chat_id, file_path, bot_api_caption, reply_markup)
+            print(f"[Drive] Delivered ({size_str}) in {time.monotonic() - t_ul:.1f}s", flush=True)
+            return msg_id, file_id, False
+        except Exception as exc:
+            print(f"[Drive] Primary upload failed ({type(exc).__name__}), trying backup upload", flush=True)
 
-        # Used for >49.5 MB files AND as backup if primary Bot API upload hits a transient error
-        if api_id and api_hash:
-            progress.update(
-                "🚀 Uploading file to Telegram..." if is_en else "🚀 در حال ارسال فایل به تلگرام...",
-                62,
-                force=True,
-            )
+    # Direct high-speed upload for >49.5 MB files AND backup if Bot API had a transient connection error
+    if api_id and api_hash:
+        progress.update(
+            "🚀 Uploading file to Telegram..." if is_en else "🚀 در حال ارسال فایل به تلگرام...",
+            62,
+            force=True,
+        )
+        for attempt in range(2):
             try:
                 t_ul = time.monotonic()
                 msg_id, file_id, already_mirrored, used_conns = asyncio.run(
@@ -1188,44 +1150,17 @@ def deliver_file(
                 ul_s = time.monotonic() - t_ul
                 mbps = (file_size / (1024 * 1024)) / max(0.1, ul_s)
                 print(f"[Drive] Delivered ({size_str}, {used_conns}x) in {ul_s:.1f}s ({mbps:.1f} MB/s)", flush=True)
-                return msg_id, file_id, None, already_mirrored
+                return msg_id, file_id, already_mirrored
             except Exception as exc:
-                print(f"[Drive] Direct upload fallback ({type(exc).__name__})", flush=True)
-        else:
-            print("[Drive] Large file fallback to direct link", flush=True)
+                print(f"[Drive] Direct upload attempt {attempt + 1} failed ({type(exc).__name__})", flush=True)
+                if attempt == 0:
+                    time.sleep(2.0)
 
-    progress.update(
-        "🌐 Uploading temporary direct download link..." if is_en else "🌐 در حال ساخت لینک مستقیم دانلود...",
-        82,
-        force=True,
+    raise DriveUserError(
+        "upload_failed",
+        "ارسال فایل به تلگرام با خطای موقت شبکه مواجه شد. لطفاً دوباره امتحان کنید.",
+        "Sending file to Telegram hit a temporary network error. Please try again.",
     )
-    temp_url = upload_to_temp_host(file_path, gofile_token)
-    if not temp_url:
-        raise DriveUserError(
-            "upload_failed",
-            "آپلود فایل ناموفق بود. لطفاً دوباره امتحان کنید.",
-            "File upload failed. Please try again.",
-        )
-
-    link_text = (
-        f"🎁 <b>Drive File Ready (Direct Link)</b>\n\n📁 <b>{name_esc}</b> ({size_str})"
-        if is_en
-        else f"🎁 <b>فایل گوگل درایو آماده شد (لینک مستقیم)</b>\n\n📁 <b>{name_esc}</b> ({size_str})"
-    )
-    resp = requests.post(
-        f"{TG_API_BASE}{bot_token}/sendMessage",
-        json={
-            "chat_id": chat_id,
-            "text": link_text,
-            "parse_mode": "HTML",
-            "reply_markup": build_result_keyboard(job_id, is_en, direct_url=temp_url),
-        },
-        timeout=15,
-    )
-    if not resp.ok:
-        raise RuntimeError(f"Failed to send temp link message: {resp.status_code}")
-    print(f"[Drive] Delivered via direct link ({size_str})", flush=True)
-    return None, None, temp_url, False
 
 
 def post_callback(
@@ -1304,7 +1239,6 @@ def main() -> int:
     bot_token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     callback_secret = (os.environ.get("CALLBACK_SECRET") or bot_token).strip()
     worker_base = (os.environ.get("WORKER_BASE_URL") or DEFAULT_WORKER_BASE).strip()
-    gofile_token = (os.environ.get("GOFILE_API_TOKEN") or "").strip()
     drive_api_key = (os.environ.get("GOOGLE_DRIVE_API_KEY") or "").strip()
     marker_dir = (os.environ.get("AMODL_CALLBACK_MARKER_DIR") or "").strip()
 
@@ -1346,7 +1280,6 @@ def main() -> int:
     if not archive_name.lower().endswith(".zip"):
         archive_name += ".zip"
     max_bytes = min(int(payload.get("max_bytes") or DEFAULT_MAX_BYTES), DEFAULT_MAX_BYTES)
-    delivery_mode = str(payload.get("delivery_mode") or "auto")
     raw_items = payload.get("items") or []
 
     progress = TelegramProgress(bot_token, chat_id, status_msg_id, title, is_en)
@@ -1378,16 +1311,14 @@ def main() -> int:
             )
             dl_path, written = download_drive_file(session, files[0], work_dir, max_bytes, max_bytes, api_key=drive_api_key)
             print(f"[Drive] Job #{job_id}: single dl={time.monotonic() - t_dl:.1f}s ({format_bytes(written)})", flush=True)
-            msg_id, file_id, temp_link, mirrored = deliver_file(
+            msg_id, file_id, mirrored = deliver_file(
                 bot_token=bot_token,
                 api_id=api_id,
                 api_hash=api_hash,
-                gofile_token=gofile_token,
                 chat_id=chat_id,
                 job_id=job_id,
                 file_path=dl_path,
                 display_name=dl_path.name,
-                delivery_mode=delivery_mode,
                 is_en=is_en,
                 progress=progress,
                 storage_channel_id=storage_channel_id,
@@ -1396,7 +1327,7 @@ def main() -> int:
             progress.delete()
             post_callback(
                 worker_base, callback_secret, marker_dir, job_id, "completed",
-                file_size=written, file_id=file_id, temp_link=temp_link, already_mirrored=mirrored,
+                file_size=written, file_id=file_id, already_mirrored=mirrored,
                 sent_msg_ids=[msg_id] if msg_id else None,
             )
             return 0
@@ -1428,16 +1359,14 @@ def main() -> int:
                 f"[Drive] Job #{job_id}: dl={dl_s:.1f}s ({format_bytes(total_downloaded)}) zip={zip_s:.1f}s ({format_bytes(zip_size)})",
                 flush=True,
             )
-            msg_id, file_id, temp_link, mirrored = deliver_file(
+            msg_id, file_id, mirrored = deliver_file(
                 bot_token=bot_token,
                 api_id=api_id,
                 api_hash=api_hash,
-                gofile_token=gofile_token,
                 chat_id=chat_id,
                 job_id=job_id,
                 file_path=zip_path,
                 display_name=archive_name,
-                delivery_mode=delivery_mode,
                 is_en=is_en,
                 progress=progress,
                 storage_channel_id=storage_channel_id,
@@ -1446,14 +1375,13 @@ def main() -> int:
             progress.delete()
             post_callback(
                 worker_base, callback_secret, marker_dir, job_id, "completed",
-                file_size=zip_size, file_id=file_id, temp_link=temp_link, already_mirrored=mirrored,
+                file_size=zip_size, file_id=file_id, already_mirrored=mirrored,
                 sent_msg_ids=[msg_id] if msg_id else None,
             )
             return 0
 
         # mode == "separate"
         total_sent_bytes = 0
-        last_temp_link: str | None = None
         sent_ids: list[int] = []
         for idx, rf in enumerate(files, start=1):
             pct = 15 + int(((idx - 1) / max(1, len(files))) * 75)
@@ -1465,16 +1393,14 @@ def main() -> int:
                 force=True,
             )
             dl_path, written = download_drive_file(session, rf, work_dir, max_bytes, max_bytes, api_key=drive_api_key)
-            mid, _fid, tlink, _mir = deliver_file(
+            mid, _fid, _mir = deliver_file(
                 bot_token=bot_token,
                 api_id=api_id,
                 api_hash=api_hash,
-                gofile_token=gofile_token,
                 chat_id=chat_id,
                 job_id=job_id,
                 file_path=dl_path,
                 display_name=dl_path.name,
-                delivery_mode=delivery_mode,
                 is_en=is_en,
                 progress=progress,
                 storage_channel_id=storage_channel_id,
@@ -1484,13 +1410,11 @@ def main() -> int:
             total_sent_bytes += written
             if mid:
                 sent_ids.append(mid)
-            if tlink:
-                last_temp_link = tlink
 
         progress.delete()
         post_callback(
             worker_base, callback_secret, marker_dir, job_id, "completed",
-            file_size=total_sent_bytes, temp_link=last_temp_link,
+            file_size=total_sent_bytes,
             sent_msg_ids=sent_ids or None,
         )
         return 0
