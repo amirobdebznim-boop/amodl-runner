@@ -11,13 +11,16 @@ AmoDL Google Drive Downloader & Telegram Uploader (Zero Drive API Key).
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import html
 import json
 import os
+import random
 import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -37,6 +40,10 @@ BOT_API_MAX_BYTES = int(49.5 * 1024 * 1024)
 DEFAULT_MAX_BYTES = 150 * 1024 * 1024
 MAX_EXPANDED_FILES = 150
 MAX_FOLDER_DEPTH = 6
+DOWNLOAD_CONCURRENCY = 8
+MTPROTO_CONNECTIONS = 6
+MTPROTO_INFLIGHT_PER_CONN = 2
+MTPROTO_PART_SIZE = 512 * 1024
 VALID_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
 
 INCOMPRESSIBLE_EXTS = {
@@ -437,29 +444,64 @@ def ensure_docs_extension(filename: str, docs_kind: str | None) -> str:
     return filename if filename.lower().endswith(ext) else f"{filename}{ext}"
 
 
+class ByteBudget:
+    """Thread-safe running byte cap shared across parallel Drive download workers."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        self.used = 0
+        self._lock = threading.Lock()
+        self.aborted = threading.Event()
+
+    def check_projected(self, incoming_bytes: int) -> bool:
+        with self._lock:
+            if self.aborted.is_set() or (self.used + incoming_bytes) > self.max_bytes:
+                self.aborted.set()
+                return False
+            return True
+
+    def consume(self, n: int) -> bool:
+        with self._lock:
+            if self.aborted.is_set() or (self.used + n) > self.max_bytes:
+                self.aborted.set()
+                return False
+            self.used += n
+            return True
+
+
 def stream_response_to_disk(
     resp: requests.Response,
     rf: ResolvedFile,
     dest_dir: Path,
     remaining_bytes: int,
     max_bytes: int,
+    budget: ByteBudget | None = None,
+    path_lock: threading.Lock | None = None,
 ) -> tuple[Path, int]:
     max_mb = max_bytes // (1024 * 1024)
     cl = resp.headers.get("Content-Length")
-    if cl and cl.isdigit() and int(cl) > remaining_bytes:
-        raise DriveUserError(
-            "too_large",
-            f"حجم فایل ({format_bytes(int(cl))}) از سقف مجاز ({max_mb} مگابایت) بیشتر است.",
-            f"File size ({format_bytes(int(cl))}) exceeds the {max_mb} MB limit.",
-        )
+    if cl and cl.isdigit():
+        cl_val = int(cl)
+        if cl_val > remaining_bytes or (budget is not None and not budget.check_projected(cl_val)):
+            raise DriveUserError(
+                "too_large",
+                f"حجم فایل ({format_bytes(cl_val)}) از سقف مجاز ({max_mb} مگابایت) بیشتر است.",
+                f"File size ({format_bytes(cl_val)}) exceeds the {max_mb} MB limit.",
+            )
 
     cd = resp.headers.get("Content-Disposition")
     filename = extract_filename_from_cd(cd) or ensure_docs_extension(
         sanitize_filename(rf.name, f"drive_{rf.file_id}"), rf.docs_kind
     )
     target_dir = dest_dir / rf.rel_dir if rf.rel_dir else dest_dir
-    target_dir.mkdir(parents=True, exist_ok=True)
-    out_path = make_unique_path(target_dir, filename)
+    if path_lock is not None:
+        with path_lock:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            out_path = make_unique_path(target_dir, filename)
+            out_path.touch()
+    else:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        out_path = make_unique_path(target_dir, filename)
 
     written = 0
     with out_path.open("wb") as fh:
@@ -467,7 +509,7 @@ def stream_response_to_disk(
             if not chunk:
                 continue
             written += len(chunk)
-            if written > remaining_bytes:
+            if written > remaining_bytes or (budget is not None and not budget.consume(len(chunk))):
                 fh.close()
                 out_path.unlink(missing_ok=True)
                 raise DriveUserError(
@@ -486,6 +528,8 @@ def download_drive_file(
     remaining_bytes: int,
     max_bytes: int,
     api_key: str = "",
+    budget: ByteBudget | None = None,
+    path_lock: threading.Lock | None = None,
 ) -> tuple[Path, int]:
     clean_key = api_key.strip()
     if clean_key:
@@ -507,7 +551,7 @@ def download_drive_file(
         api_resp = session.get(api_url, params=api_params, headers=headers, stream=True, timeout=(15, 120))
         try:
             if api_resp.ok:
-                return stream_response_to_disk(api_resp, rf, dest_dir, remaining_bytes, max_bytes)
+                return stream_response_to_disk(api_resp, rf, dest_dir, remaining_bytes, max_bytes, budget=budget, path_lock=path_lock)
             err_body = api_resp.text[:2048]
             err, should_fallback = classify_drive_api_error(api_resp.status_code, err_body)
             if not should_fallback and err is not None:
@@ -548,12 +592,91 @@ def download_drive_file(
                 f"Google Drive returned HTTP {resp.status_code}.",
             )
 
-        return stream_response_to_disk(resp, rf, dest_dir, remaining_bytes, max_bytes)
+        return stream_response_to_disk(resp, rf, dest_dir, remaining_bytes, max_bytes, budget=budget, path_lock=path_lock)
     finally:
         resp.close()
 
 
+def download_files_parallel(
+    files: list[ResolvedFile],
+    dest_dir: Path,
+    max_bytes: int,
+    api_key: str,
+    progress: "TelegramProgress",
+    is_en: bool,
+) -> int:
+    budget = ByteBudget(max_bytes)
+    path_lock = threading.Lock()
+    done_lock = threading.Lock()
+    done_count = 0
+    total = len(files)
+    tls = threading.local()
+    created_sessions: list[requests.Session] = []
+    sess_lock = threading.Lock()
+
+    def _get_session() -> requests.Session:
+        s = getattr(tls, "session", None)
+        if s is None:
+            s = requests.Session()
+            s.headers.update({"User-Agent": DEFAULT_USER_AGENT, "Accept-Language": "en-US,en;q=0.9"})
+            tls.session = s
+            with sess_lock:
+                created_sessions.append(s)
+        return s
+
+    def _worker(rf: ResolvedFile) -> int:
+        nonlocal done_count
+        if budget.aborted.is_set():
+            return 0
+        _p, written = download_drive_file(
+            _get_session(),
+            rf,
+            dest_dir,
+            max_bytes,
+            max_bytes,
+            api_key=api_key,
+            budget=budget,
+            path_lock=path_lock,
+        )
+        with done_lock:
+            done_count += 1
+            cur = done_count
+        pct = 15 + int((cur / max(1, total)) * 35)
+        progress.update(
+            f"⬇️ Downloading files ({cur}/{total})..."
+            if is_en
+            else f"⬇️ در حال دانلود فایل‌ها ({cur} از {total})...",
+            pct,
+            force=(cur == total),
+        )
+        return written
+
+    workers = min(DOWNLOAD_CONCURRENCY, max(1, total))
+    first_err: Exception | None = None
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_worker, rf) for rf in files]
+            for fut in as_completed(futs):
+                try:
+                    fut.result()
+                except Exception as exc:
+                    budget.aborted.set()
+                    if first_err is None:
+                        first_err = exc
+    finally:
+        for s in created_sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
+    if first_err is not None:
+        raise first_err
+    return budget.used
+
+
 class TelegramProgress:
+    """Non-blocking Telegram progress updater (runs HTTP edits on a daemon thread)."""
+
     def __init__(self, bot_token: str, chat_id: int, status_msg_id: int | None, title: str, is_en: bool) -> None:
         self.bot_token = bot_token
         self.chat_id = chat_id
@@ -561,44 +684,78 @@ class TelegramProgress:
         self.title = title
         self.is_en = is_en
         self._last_edit = 0.0
+        self._lock = threading.Lock()
+        self._pending: str | None = None
+        self._event = threading.Event()
+        self._stop = False
+        self._session = requests.Session()
+        self._thread: threading.Thread | None = None
+        if status_msg_id:
+            self._thread = threading.Thread(target=self._run_loop, daemon=True)
+            self._thread.start()
+
+    def _run_loop(self) -> None:
+        while True:
+            self._event.wait(timeout=1.0)
+            with self._lock:
+                if self._stop:
+                    return
+                text = self._pending
+                self._pending = None
+                self._event.clear()
+            if text and self.status_msg_id:
+                try:
+                    self._session.post(
+                        f"{TG_API_BASE}{self.bot_token}/editMessageText",
+                        json={"chat_id": self.chat_id, "message_id": self.status_msg_id, "text": text, "parse_mode": "HTML"},
+                        timeout=6,
+                    )
+                except Exception:
+                    pass
 
     def update(self, stage: str, percent: int, force: bool = False) -> None:
         if not self.status_msg_id:
             return
         now = time.monotonic()
-        if not force and (now - self._last_edit) < 2.2:
-            return
-        self._last_edit = now
-        pct = max(0, min(100, int(percent)))
-        filled = pct // 10
-        bar = "█" * filled + "▱" * (10 - filled)
-        title_esc = html.escape(self.title)
-        if self.is_en:
-            text = (
-                f"⌛ <b>Google Drive Download</b>\n\n"
-                f"📁 <b>{title_esc}</b>\n\n"
-                f"{stage}\n<code>[{bar}]</code> <b>{pct}%</b>"
-            )
-        else:
-            text = (
-                f"⌛ <b>در حال دانلود از گوگل درایو</b>\n\n"
-                f"📁 <b>{title_esc}</b>\n\n"
-                f"{stage}\n<code>[{bar}]</code> <b>{pct}%</b>"
-            )
-        try:
-            requests.post(
-                f"{TG_API_BASE}{self.bot_token}/editMessageText",
-                json={"chat_id": self.chat_id, "message_id": self.status_msg_id, "text": text, "parse_mode": "HTML"},
-                timeout=8,
-            )
-        except Exception:
-            pass
+        with self._lock:
+            if self._stop:
+                return
+            if not force and (now - self._last_edit) < 2.5:
+                return
+            self._last_edit = now
+            pct = max(0, min(100, int(percent)))
+            filled = pct // 10
+            bar = "█" * filled + "▱" * (10 - filled)
+            title_esc = html.escape(self.title)
+            if self.is_en:
+                text = (
+                    f"⌛ <b>Google Drive Download</b>\n\n"
+                    f"📁 <b>{title_esc}</b>\n\n"
+                    f"{stage}\n<code>[{bar}]</code> <b>{pct}%</b>"
+                )
+            else:
+                text = (
+                    f"⌛ <b>در حال دانلود از گوگل درایو</b>\n\n"
+                    f"📁 <b>{title_esc}</b>\n\n"
+                    f"{stage}\n<code>[{bar}]</code> <b>{pct}%</b>"
+                )
+            self._pending = text
+            self._event.set()
+
+    def _stop_worker(self) -> None:
+        with self._lock:
+            self._stop = True
+            self._pending = None
+            self._event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
     def delete(self) -> None:
+        self._stop_worker()
         if not self.status_msg_id:
             return
         try:
-            requests.post(
+            self._session.post(
                 f"{TG_API_BASE}{self.bot_token}/deleteMessage",
                 json={"chat_id": self.chat_id, "message_id": self.status_msg_id},
                 timeout=8,
@@ -608,6 +765,7 @@ class TelegramProgress:
         self.status_msg_id = None
 
     def show_error(self, message: str) -> None:
+        self._stop_worker()
         kb = {
             "inline_keyboard": [[
                 {
@@ -620,7 +778,7 @@ class TelegramProgress:
         body = f"❌ <b>{html.escape(message)}</b>"
         if self.status_msg_id:
             try:
-                r = requests.post(
+                r = self._session.post(
                     f"{TG_API_BASE}{self.bot_token}/editMessageText",
                     json={
                         "chat_id": self.chat_id,
@@ -636,7 +794,7 @@ class TelegramProgress:
             except Exception:
                 pass
         try:
-            requests.post(
+            self._session.post(
                 f"{TG_API_BASE}{self.bot_token}/sendMessage",
                 json={"chat_id": self.chat_id, "text": body, "parse_mode": "HTML", "reply_markup": kb},
                 timeout=10,
@@ -694,6 +852,100 @@ def send_via_bot_api(
     raise RuntimeError(f"Bot API sendDocument failed: {resp.status_code} {data.get('description', '')}")
 
 
+async def parallel_upload_big_file(
+    main_client: Any,
+    api_id: int,
+    api_hash: str,
+    file_path: Path,
+    progress: TelegramProgress,
+) -> tuple[Any, int]:
+    """Uploads a >10 MB file over multiple parallel MTProto connections sharing the bot's auth_key."""
+    from telethon import TelegramClient
+    from telethon.errors import FloodWaitError
+    from telethon.sessions import MemorySession
+    from telethon.tl.functions.upload import SaveBigFilePartRequest
+    from telethon.tl.types import InputFileBig
+
+    file_size = file_path.stat().st_size
+    part_size = MTPROTO_PART_SIZE
+    total_parts = (file_size + part_size - 1) // part_size
+    file_id = random.getrandbits(63)
+
+    helper_clients: list[Any] = []
+    dc_id = main_client.session.dc_id
+    server_addr = main_client.session.server_address
+    port = main_client.session.port
+    auth_key = main_client.session.auth_key
+
+    # Open parallel TCP connections reusing the authenticated key (distinct random session_id per connection)
+    extra_count = min(max(0, MTPROTO_CONNECTIONS - 1), max(0, total_parts - 1))
+
+    async def _open_helper() -> Any:
+        sess = MemorySession()
+        sess.set_dc(dc_id, server_addr, port)
+        sess.auth_key = auth_key
+        c = TelegramClient(sess, api_id, api_hash, receive_updates=False)
+        await c.connect()
+        return c
+
+    if extra_count > 0:
+        opened = await asyncio.gather(*(_open_helper() for _ in range(extra_count)), return_exceptions=True)
+        for item in opened:
+            if not isinstance(item, Exception):
+                helper_clients.append(item)
+
+    pool_clients = [main_client, *helper_clients]
+    uploaded_bytes = 0
+    next_part = 0
+    read_lock = asyncio.Lock()
+
+    try:
+        with file_path.open("rb") as fh:
+            async def _worker(conn: Any) -> None:
+                nonlocal next_part, uploaded_bytes
+                while True:
+                    async with read_lock:
+                        if next_part >= total_parts:
+                            return
+                        part_idx = next_part
+                        next_part += 1
+                        fh.seek(part_idx * part_size)
+                        chunk = fh.read(part_size)
+                    if not chunk:
+                        return
+                    for attempt in range(4):
+                        try:
+                            ok = await conn(SaveBigFilePartRequest(file_id, part_idx, total_parts, chunk))
+                            if not ok:
+                                raise RuntimeError(f"SaveBigFilePart returned False for part {part_idx}")
+                            break
+                        except FloodWaitError as fw:
+                            await asyncio.sleep(min(fw.seconds, 30) + 0.5)
+                        except Exception:
+                            if attempt == 3:
+                                raise
+                            await asyncio.sleep(0.5 * (attempt + 1))
+                    uploaded_bytes += len(chunk)
+                    pct = 60 + int((uploaded_bytes / max(1, file_size)) * 35)
+                    stage = (
+                        f"🚀 Uploading to Telegram ({format_bytes(uploaded_bytes)} / {format_bytes(file_size)})..."
+                        if progress.is_en
+                        else f"🚀 در حال آپلود به تلگرام ({format_bytes(uploaded_bytes)} از {format_bytes(file_size)})..."
+                    )
+                    progress.update(stage, pct)
+
+            tasks = [
+                asyncio.create_task(_worker(conn))
+                for conn in pool_clients
+                for _ in range(MTPROTO_INFLIGHT_PER_CONN)
+            ]
+            await asyncio.gather(*tasks)
+    finally:
+        await asyncio.gather(*(c.disconnect() for c in helper_clients), return_exceptions=True)
+
+    return InputFileBig(id=file_id, parts=total_parts, name=file_path.name), len(pool_clients)
+
+
 async def send_via_mtproto(
     api_id: int,
     api_hash: str,
@@ -705,37 +957,55 @@ async def send_via_mtproto(
     progress: TelegramProgress,
     storage_channel_id: str | None,
     cache_in_channel: bool,
-) -> tuple[int | None, str | None, bool]:
+) -> tuple[int | None, str | None, bool, int]:
     from telethon import TelegramClient
     from telethon.sessions import MemorySession
-    from telethon.tl.types import InputPeerUser
+    from telethon.tl.types import DocumentAttributeFilename, InputPeerUser
 
     client = TelegramClient(MemorySession(), api_id, api_hash, receive_updates=False)
     await client.start(bot_token=bot_token)
+    used_conns = 1
     try:
         try:
             peer = await client.get_input_entity(chat_id)
         except Exception:
             peer = InputPeerUser(user_id=chat_id, access_hash=0)
 
-        def _on_progress(current: int, total: int) -> None:
-            if total > 0:
-                pct = 60 + int((current / total) * 35)
-                stage = (
-                    f"🚀 Uploading to Telegram ({format_bytes(current)} / {format_bytes(total)})..."
-                    if progress.is_en
-                    else f"🚀 در حال آپلود به تلگرام ({format_bytes(current)} از {format_bytes(total)})..."
-                )
-                progress.update(stage, pct)
+        file_size = file_path.stat().st_size
+        if file_size > 10 * 1024 * 1024:
+            try:
+                input_file, used_conns = await parallel_upload_big_file(client, api_id, api_hash, file_path, progress)
+            except Exception as par_exc:
+                print(f"[Drive] Parallel MTProto fallback ({type(par_exc).__name__}), retrying on main connection", flush=True)
+                input_file = await client.upload_file(str(file_path), part_size_kb=512)
+                used_conns = 1
+            sent = await client.send_file(
+                peer,
+                input_file,
+                caption=caption_plain_html,
+                parse_mode="html",
+                force_document=True,
+                attributes=[DocumentAttributeFilename(file_path.name)],
+            )
+        else:
+            def _on_progress(current: int, total: int) -> None:
+                if total > 0:
+                    pct = 60 + int((current / total) * 35)
+                    stage = (
+                        f"🚀 Uploading to Telegram ({format_bytes(current)} / {format_bytes(total)})..."
+                        if progress.is_en
+                        else f"🚀 در حال آپلود به تلگرام ({format_bytes(current)} از {format_bytes(total)})..."
+                    )
+                    progress.update(stage, pct)
 
-        sent = await client.send_file(
-            peer,
-            str(file_path),
-            caption=caption_plain_html,
-            parse_mode="html",
-            force_document=True,
-            progress_callback=_on_progress,
-        )
+            sent = await client.send_file(
+                peer,
+                str(file_path),
+                caption=caption_plain_html,
+                parse_mode="html",
+                force_document=True,
+                progress_callback=_on_progress,
+            )
         sent_msg_id = getattr(sent, "id", None)
     finally:
         await client.disconnect()
@@ -778,7 +1048,7 @@ async def send_via_mtproto(
         except Exception:
             pass
 
-    return sent_msg_id, cached_file_id, already_mirrored
+    return sent_msg_id, cached_file_id, already_mirrored, used_conns
 
 
 def upload_to_temp_host(file_path: Path, gofile_token: str) -> str | None:
@@ -862,11 +1132,12 @@ def deliver_file(
                 force=True,
             )
             try:
+                t_ul = time.monotonic()
                 _msg_id, file_id = send_via_bot_api(bot_token, chat_id, file_path, bot_api_caption, reply_markup)
-                print(f"[Drive] Delivered via Bot API ({size_str})")
+                print(f"[Drive] Delivered via Bot API ({size_str}) in {time.monotonic() - t_ul:.1f}s", flush=True)
                 return file_id, None, False
             except Exception as exc:
-                print(f"[Drive] Bot API upload failed, trying fallback: {type(exc).__name__}")
+                print(f"[Drive] Bot API upload failed, trying fallback: {type(exc).__name__}", flush=True)
         elif api_id and api_hash:
             progress.update(
                 "🚀 Uploading large file to Telegram (MTProto)..." if is_en else "🚀 در حال آپلود مستقیم فایل حجیم به تلگرام (MTProto)...",
@@ -874,7 +1145,8 @@ def deliver_file(
                 force=True,
             )
             try:
-                _msg_id, file_id, already_mirrored = asyncio.run(
+                t_ul = time.monotonic()
+                _msg_id, file_id, already_mirrored, used_conns = asyncio.run(
                     send_via_mtproto(
                         api_id=api_id,
                         api_hash=api_hash,
@@ -888,12 +1160,14 @@ def deliver_file(
                         cache_in_channel=cache_in_channel,
                     )
                 )
-                print(f"[Drive] Delivered via MTProto ({size_str})")
+                ul_s = time.monotonic() - t_ul
+                mbps = (file_size / (1024 * 1024)) / max(0.1, ul_s)
+                print(f"[Drive] Delivered via MTProto-{used_conns}x ({size_str}) in {ul_s:.1f}s ({mbps:.1f} MB/s)", flush=True)
                 return file_id, None, already_mirrored
             except Exception as exc:
-                print(f"[Drive] MTProto upload failed ({type(exc).__name__}), falling back to temp host")
+                print(f"[Drive] MTProto upload failed ({type(exc).__name__}), falling back to temp host", flush=True)
         else:
-            print("[Drive] File > 49.5 MB and TELEGRAM_API_ID/TELEGRAM_API_HASH not configured; using temp host fallback")
+            print("[Drive] File > 49.5 MB and TELEGRAM_API_ID/TELEGRAM_API_HASH not configured; using temp host fallback", flush=True)
 
     progress.update(
         "🌐 Uploading temporary direct download link..." if is_en else "🌐 در حال ساخت لینک مستقیم دانلود...",
@@ -1075,12 +1349,14 @@ def main() -> int:
         print(f"[Drive] Job #{job_id}: mode={mode}, resolved_files={len(files)}, api={'v3' if drive_api_key else 'public'}")
 
         if mode == "single":
+            t_dl = time.monotonic()
             progress.update(
                 "⬇️ Downloading from Google Drive..." if is_en else "⬇️ در حال دانلود از گوگل درایو...",
                 30,
                 force=True,
             )
             dl_path, written = download_drive_file(session, files[0], work_dir, max_bytes, max_bytes, api_key=drive_api_key)
+            print(f"[Drive] Job #{job_id}: single dl={time.monotonic() - t_dl:.1f}s ({format_bytes(written)})", flush=True)
             file_id, temp_link, mirrored = deliver_file(
                 bot_token=bot_token,
                 api_id=api_id,
@@ -1106,27 +1382,18 @@ def main() -> int:
         if mode == "zip":
             staging = work_dir / "stage"
             staging.mkdir(parents=True, exist_ok=True)
-            total_downloaded = 0
-            for idx, rf in enumerate(files, start=1):
-                pct = 15 + int((idx / max(1, len(files))) * 35)
-                progress.update(
-                    f"⬇️ Downloading files ({idx}/{len(files)})..."
-                    if is_en
-                    else f"⬇️ در حال دانلود فایل‌ها ({idx} از {len(files)})...",
-                    pct,
-                    force=(idx == 1 or idx == len(files)),
-                )
-                remaining = max_bytes - total_downloaded
-                if remaining <= 0:
-                    max_mb = max_bytes // (1024 * 1024)
-                    raise DriveUserError(
-                        "too_large",
-                        f"مجموع حجم فایل‌ها از سقف مجاز ({max_mb} مگابایت) رد شد.",
-                        f"Total files size exceeded the {max_mb} MB limit.",
-                    )
-                _p, written = download_drive_file(session, rf, staging, remaining, max_bytes, api_key=drive_api_key)
-                total_downloaded += written
+            t_dl = time.monotonic()
+            progress.update(
+                f"⬇️ Downloading {len(files)} file(s) in parallel..."
+                if is_en
+                else f"⬇️ در حال دانلود موازی {len(files)} فایل...",
+                15,
+                force=True,
+            )
+            total_downloaded = download_files_parallel(files, staging, max_bytes, drive_api_key, progress, is_en)
+            dl_s = time.monotonic() - t_dl
 
+            t_zip = time.monotonic()
             progress.update(
                 "📦 Packing ZIP archive..." if is_en else "📦 در حال ساخت فایل ZIP...",
                 55,
@@ -1134,6 +1401,11 @@ def main() -> int:
             )
             zip_path = work_dir / archive_name
             zip_size = build_zip_archive(staging, zip_path, max_bytes)
+            zip_s = time.monotonic() - t_zip
+            print(
+                f"[Drive] Job #{job_id}: dl={dl_s:.1f}s ({format_bytes(total_downloaded)}) zip={zip_s:.1f}s ({format_bytes(zip_size)})",
+                flush=True,
+            )
             file_id, temp_link, mirrored = deliver_file(
                 bot_token=bot_token,
                 api_id=api_id,
