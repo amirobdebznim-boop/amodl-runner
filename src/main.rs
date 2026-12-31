@@ -4698,9 +4698,26 @@ const fs = require('fs');
 const vm = require('vm');
 const exprs = JSON.parse(fs.readFileSync(0, 'utf8'));
 const out = [];
+const docStub = {
+  children: [{}],
+  childNodes: [{}],
+  documentElement: {},
+  body: {},
+  getElementsByTagName: () => [{}],
+  getElementById: () => ({}),
+  querySelector: () => ({}),
+  querySelectorAll: () => [{}],
+  createElement: () => ({}),
+};
 for (const expr of exprs) {
   try {
-    const val = String(vm.runInNewContext('(' + expr + ')', Object.create(null), { timeout: 200 }));
+    const val = String(
+      vm.runInNewContext(
+        'var window = this, self = this; (' + expr + ')',
+        { document: docStub },
+        { timeout: 200 }
+      )
+    );
     if (/^[0-9a-fA-F]{16,}$/.test(val)) out.push(val);
   } catch {}
 }
