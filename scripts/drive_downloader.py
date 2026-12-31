@@ -832,24 +832,42 @@ def send_via_bot_api(
     caption: str,
     reply_markup: dict[str, Any],
 ) -> tuple[int | None, str | None]:
-    with file_path.open("rb") as fh:
-        resp = requests.post(
-            f"{TG_API_BASE}{bot_token}/sendDocument",
-            data={
-                "chat_id": str(chat_id),
-                "caption": caption,
-                "parse_mode": "HTML",
-                "reply_markup": json.dumps(reply_markup),
-            },
-            files={"document": (file_path.name, fh, "application/octet-stream")},
-            timeout=(15, 180),
-        )
-    data = resp.json() if resp.content else {}
-    if resp.ok and data.get("ok"):
-        msg_id = data.get("result", {}).get("message_id")
-        file_id = data.get("result", {}).get("document", {}).get("file_id")
-        return msg_id, file_id
-    raise RuntimeError(f"Bot API sendDocument failed: {resp.status_code} {data.get('description', '')}")
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            with file_path.open("rb") as fh:
+                resp = requests.post(
+                    f"{TG_API_BASE}{bot_token}/sendDocument",
+                    data={
+                        "chat_id": str(chat_id),
+                        "caption": caption,
+                        "parse_mode": "HTML",
+                        "reply_markup": json.dumps(reply_markup),
+                    },
+                    files={"document": (file_path.name, fh, "application/octet-stream")},
+                    timeout=(15, 180),
+                )
+            data = resp.json() if resp.content else {}
+            if resp.ok and data.get("ok"):
+                msg_id = data.get("result", {}).get("message_id")
+                file_id = data.get("result", {}).get("document", {}).get("file_id")
+                return msg_id, file_id
+            if resp.status_code == 429:
+                wait_s = min(15, max(1, int(data.get("parameters", {}).get("retry_after", 2))))
+                time.sleep(wait_s)
+                last_err = RuntimeError(f"Telegram 429: {data.get('description', '')}")
+                continue
+            if resp.status_code >= 500 and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                last_err = RuntimeError(f"Telegram HTTP {resp.status_code}")
+                continue
+            raise RuntimeError(f"Bot API sendDocument failed: {resp.status_code} {data.get('description', '')}")
+        except requests.RequestException as exc:
+            last_err = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+    raise last_err or RuntimeError("Bot API sendDocument failed")
 
 
 async def parallel_upload_big_file(
@@ -1142,8 +1160,10 @@ def deliver_file(
                 print(f"[Drive] Delivered ({size_str}) in {time.monotonic() - t_ul:.1f}s", flush=True)
                 return msg_id, file_id, None, False
             except Exception as exc:
-                print(f"[Drive] Direct upload fallback: {type(exc).__name__}", flush=True)
-        elif api_id and api_hash:
+                print(f"[Drive] Primary upload failed ({type(exc).__name__}), trying backup upload", flush=True)
+
+        # Used for >49.5 MB files AND as backup if primary Bot API upload hits a transient error
+        if api_id and api_hash:
             progress.update(
                 "🚀 Uploading file to Telegram..." if is_en else "🚀 در حال ارسال فایل به تلگرام...",
                 62,
