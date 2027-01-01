@@ -8343,9 +8343,18 @@ fn effective_image_referer<'a>(url: &str, fallback_referer: &'a str) -> &'a str 
         } else {
             "https://ninkocomics.com/chapter/"
         }
+    } else if is_mgread_url(url) {
+        "https://mgread.io/"
     } else {
         fallback_referer
     }
+}
+
+fn is_mgread_url(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "mgread.io" || h.ends_with(".mgread.io"))
 }
 
 async fn fetch_image_bytes(client: &Client, url: &str, referer: &str) -> Option<Vec<u8>> {
@@ -8377,24 +8386,34 @@ async fn fetch_image_bytes_with_proxy(
             .zip(Url::parse(ref_to_send).ok())
             .is_some_and(|(u, r)| u.host_str() == r.host_str() && u.scheme() == r.scheme());
         let is_ninko_img = current_url.contains("ninkocomics.com");
-        let mut req = client
-            .get(&current_url)
-            .header("User-Agent", USER_AGENT)
-            .header(
-                "Accept",
-                if is_ninko_img {
-                    "*/*"
-                } else {
-                    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
-                },
-            )
-            .header("sec-ch-ua", r#""Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133""#)
-            .header("sec-ch-ua-mobile", "?0")
-            .header("sec-ch-ua-platform", r#""Windows""#)
-            .header("sec-fetch-dest", if is_ninko_img { "empty" } else { "image" })
-            .header("sec-fetch-mode", if is_ninko_img { "cors" } else { "no-cors" })
-            .header("sec-fetch-site", if is_same_origin { "same-origin" } else { "cross-site" })
-            .timeout(req_timeout);
+        let is_mgread_img = is_mgread_url(&current_url);
+        let mut req = if is_mgread_img {
+            // Mgread's Cloudflare WAF challenges spoofed Chrome UA + sec-ch-ua, but serves 200 to honest Runner UA
+            client
+                .get(&current_url)
+                .header("User-Agent", "AmoDL-Runner/1.0")
+                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                .timeout(req_timeout)
+        } else {
+            client
+                .get(&current_url)
+                .header("User-Agent", USER_AGENT)
+                .header(
+                    "Accept",
+                    if is_ninko_img {
+                        "*/*"
+                    } else {
+                        "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+                    },
+                )
+                .header("sec-ch-ua", r#""Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133""#)
+                .header("sec-ch-ua-mobile", "?0")
+                .header("sec-ch-ua-platform", r#""Windows""#)
+                .header("sec-fetch-dest", if is_ninko_img { "empty" } else { "image" })
+                .header("sec-fetch-mode", if is_ninko_img { "cors" } else { "no-cors" })
+                .header("sec-fetch-site", if is_same_origin { "same-origin" } else { "cross-site" })
+                .timeout(req_timeout)
+        };
         if !ref_to_send.is_empty() {
             req = req.header("Referer", ref_to_send);
         }
@@ -12952,5 +12971,16 @@ mod tests {
             .expect("failed to descramble first Magapoke image");
         assert_eq!(detect_image_ext(&descrambled), Some(".jpg"));
         println!("Magapoke first image OK: {} bytes -> {} descrambled bytes", raw.len(), descrambled.len());
+    }
+
+    #[test]
+    fn test_mgread_url_and_referer() {
+        assert!(is_mgread_url("https://mgread.io/wp-content/uploads/cover.webp"));
+        assert!(is_mgread_url("https://mg-v1.mgread.io/855/98/01.jpg"));
+        assert!(!is_mgread_url("https://evilmgread.io/01.jpg"));
+        assert_eq!(
+            effective_image_referer("https://mg-v1.mgread.io/855/98/01.jpg", "https://example.com/"),
+            "https://mgread.io/"
+        );
     }
 }
