@@ -2,137 +2,111 @@ name: Test Storage Connectivity (Arvan & S3)
 
 on:
   workflow_dispatch:
+    inputs:
+      bucket_url:
+        description: 'Specific Arvan bucket URL to test'
+        required: false
+        default: 'https://test-in6b4rl8yk.s3.ir-central1.arvanstorage.ir'
+        type: string
 
 jobs:
   probe-storage:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
-      - name: Probe ArvanCloud and S3 endpoints from GitHub Actions
+      - name: Probe target Arvan bucket and S3 endpoints from GitHub Actions
+        env:
+          BUCKET_URL: ${{ inputs.bucket_url || 'https://test-in6b4rl8yk.s3.ir-central1.arvanstorage.ir' }}
         run: |
           set -u
 
           echo "=== Runner Network Identity ==="
-          curl -sS --max-time 8 https://ipinfo.io/json || true
+          curl -sS --connect-timeout 4 --max-time 6 https://ipinfo.io/json || true
           echo ""
           echo "UTC Time: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           echo ""
 
-          HOSTS=(
-            "s3.ir-central1.arvanstorage.ir|Arvan S3 Central (Simin unified)|s3"
-            "s3.ir-northwest1.arvanstorage.ir|Arvan S3 North-West (Shahriar unified)|s3"
-            "hot.ir-central1.arvanstorage.ir|Arvan S3 Bamdad (Hi-Ops)|s3"
-            "s3.ir-thr-at1.arvanstorage.ir|Arvan S3 Simin (legacy)|s3"
-            "s3.ir-tbz-sh1.arvanstorage.ir|Arvan S3 Shahriar (legacy)|s3"
-            "storage.arvanapis.ir|Arvan Storage Mgmt API|web"
-            "napi.arvancloud.ir|Arvan Panel API|web"
-            "www.arvancloud.ir|Arvan Main Website|web"
-            "storage.c2.liara.space|Liara S3 (c2 .space)|s3"
-            "storage.iran.liara.space|Liara S3 (iran .space)|s3"
-            "storage.c2.liara.site|Liara S3 (c2 .site)|s3"
-            "s3.thr1.sotoon.ir|Sotoon S3 (Neda thr1)|s3"
-            "s3.thr2.sotoon.ir|Sotoon S3 (Afra thr2)|s3"
-            "parspack.com|Parspack Main|web"
-            "r2.cloudflarestorage.com|Cloudflare R2 (baseline)|s3"
-            "upload.gofile.io|Gofile (current primary)|web"
-            "litterbox.catbox.moe|Litterbox (current fallback)|web"
-            "tmpfiles.org|tmpfiles.org (current fallback)|web"
-          )
+          probe_url() {
+            local label="$1"
+            local url="$2"
+            local host
+            host=$(echo "$url" | sed -E 's|^https?://([^/:]+).*|\1|')
+            local ips
+            ips=$(dig +short +time=2 +tries=1 A "$host" | grep -E '^[0-9]+\.' | tr '\n' ',' | sed 's/,$//')
+            [ -z "$ips" ] && ips="NXDOMAIN"
 
-          SUMMARY_FILE="$GITHUB_STEP_SUMMARY"
-          {
-            echo "## Storage Connectivity Probe from GitHub Actions (\`ubuntu-latest\`)"
-            echo ""
-            echo "| Endpoint | Label | DNS IP | ICMP | HTTP | TCP (s) | TLS (s) | TTFB (s) | Total (s) | Response Snippet |"
-            echo "|---|---|---|---|---|---|---|---|---|---|"
-          } > /tmp/probe_table.md
+            local body_file="/tmp/b_$(echo "$host" | tr '.' '_').txt"
+            local err_file="/tmp/e_$(echo "$host" | tr '.' '_').txt"
+            rm -f "$body_file" "$err_file"
 
-          echo "=== Endpoint Matrix (DNS + ICMP + HTTPS GET) ==="
-          for entry in "${HOSTS[@]}"; do
-            IFS='|' read -r host label kind <<< "$entry"
-            ip=$(dig +short A "$host" | grep -E '^[0-9]+\.' | head -n 1)
-            [ -z "$ip" ] && ip="NXDOMAIN"
-
-            icmp="blocked/timeout"
-            if [ "$ip" != "NXDOMAIN" ]; then
-              if ping_out=$(ping -c 1 -W 2 "$host" 2>&1); then
-                rtt=$(echo "$ping_out" | grep -oE 'time=[0-9.]+ ms' | head -n 1)
-                icmp="${rtt:-ok}"
-              fi
-            fi
-
-            body_file="/tmp/body_${host}.txt"
-            rm -f "$body_file"
-            metrics=$(curl -sS -o "$body_file" --max-time 12 \
+            local m
+            m=$(curl -sS --connect-timeout 5 --max-time 8 -o "$body_file" \
               -w "%{http_code}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}" \
-              "https://${host}/" 2>/tmp/err_${host}.txt) || metrics="ERR|0|0|0|0"
+              "$url" 2>"$err_file") || m="ERR|0|0|0|0"
 
-            IFS='|' read -r code t_conn t_tls t_ttfb t_tot <<< "$metrics"
+            IFS='|' read -r code t_conn t_tls t_ttfb t_tot <<< "$m"
+            local snip
             if [ "$code" = "ERR" ]; then
-              snippet=$(tr '\n\r|' '   ' < "/tmp/err_${host}.txt" | cut -c1-80)
+              snip=$(tr '\n\r|' '   ' < "$err_file" | cut -c1-90)
             else
-              snippet=$(tr '\n\r|' '   ' < "$body_file" | sed 's/  */ /g' | cut -c1-80)
+              snip=$(tr '\n\r|' '   ' < "$body_file" | sed 's/  */ /g' | cut -c1-90)
             fi
-            [ -z "$snippet" ] && snippet="-"
+            [ -z "$snip" ] && snip="-"
 
-            printf "%-36s | IP=%-15s | HTTP=%-3s | conn=%-6s tls=%-6s ttfb=%-6s tot=%-6s | %s\n" \
-              "$host" "$ip" "$code" "$t_conn" "$t_tls" "$t_ttfb" "$t_tot" "$snippet"
-            echo "| \`$host\` | $label | \`$ip\` | $icmp | \`$code\` | $t_conn | $t_tls | $t_ttfb | $t_tot | \`$snippet\` |" >> /tmp/probe_table.md
+            printf "%-32s | %-46s | IP=%-15s | HTTP=%-3s | tcp=%-5s tls=%-5s tot=%-5s | %s\n" \
+              "$label" "$host" "${ips%%,*}" "$code" "$t_conn" "$t_tls" "$t_tot" "$snip"
+          }
+
+          echo "=== 1. TARGET BUCKET PROBE ==="
+          BUCKET_HOST=$(echo "$BUCKET_URL" | sed -E 's|^https?://([^/:]+).*|\1|')
+          BUCKET_NAME="${BUCKET_HOST%%.*}"
+          BASE_HOST="${BUCKET_HOST#*.}"
+
+          probe_url "Target Bucket HTTPS (vhost)" "https://${BUCKET_HOST}/"
+          probe_url "Target Bucket HTTP:80"       "http://${BUCKET_HOST}/"
+          probe_url "Target Bucket Path-Style"    "https://${BASE_HOST}/${BUCKET_NAME}/"
+
+          echo ""
+          echo "=== 2. TARGET BUCKET 64KB PUT PROBE (unsigned) ==="
+          dd if=/dev/zero of=/tmp/probe64k.bin bs=1024 count=64 status=none
+          for put_url in "https://${BUCKET_HOST}/probe.bin" "https://${BASE_HOST}/${BUCKET_NAME}/probe.bin"; do
+            rm -f /tmp/put_b.txt /tmp/put_e.txt
+            pm=$(curl -sS -X PUT --data-binary @/tmp/probe64k.bin \
+              --connect-timeout 5 --max-time 10 -o /tmp/put_b.txt \
+              -w "%{http_code}|%{time_connect}|%{time_total}" \
+              "$put_url" 2>/tmp/put_e.txt) || pm="ERR|0|0"
+            IFS='|' read -r pc ptc ptt <<< "$pm"
+            psnip=$( [ "$pc" = "ERR" ] && cat /tmp/put_e.txt || cat /tmp/put_b.txt )
+            psnip=$(echo "$psnip" | tr '\n\r' '  ' | cut -c1-100)
+            echo "PUT $put_url -> HTTP=$pc tcp=${ptc}s tot=${ptt}s | $psnip"
           done
 
           echo ""
-          echo "=== Arvan S3 Stability (3x GET) & 256KB PUT Probe ==="
-          dd if=/dev/zero of=/tmp/probe_256k.bin bs=1024 count=256 status=none
+          echo "=== 3. ARVAN & IRANIAN S3 MATRIX ==="
+          probe_url "Arvan Central (Simin new)"    "https://s3.ir-central1.arvanstorage.ir/"
+          probe_url "Arvan NorthWest (Shahriar)"   "https://s3.ir-northwest1.arvanstorage.ir/"
+          probe_url "Arvan Bamdad (Hi-Ops)"        "https://hot.ir-central1.arvanstorage.ir/"
+          probe_url "Arvan Simin (legacy)"         "https://s3.ir-thr-at1.arvanstorage.ir/"
+          probe_url "Arvan Shahriar (legacy)"      "https://s3.ir-tbz-sh1.arvanstorage.ir/"
+          probe_url "Arvan Storage API"            "https://storage.arvanapis.ir/"
+          probe_url "Arvan Panel API"              "https://napi.arvancloud.ir/"
+          probe_url "Arvan Main Website"           "https://www.arvancloud.ir/"
+          probe_url "Liara c2 (.space)"            "https://storage.c2.liara.space/"
+          probe_url "Liara iran (.space)"          "https://storage.iran.liara.space/"
+          probe_url "Liara c2 (.site)"             "https://storage.c2.liara.site/"
+          probe_url "Sotoon Neda (thr1)"           "https://s3.thr1.sotoon.ir/"
+          probe_url "Sotoon Afra (thr2)"           "https://s3.thr2.sotoon.ir/"
+          probe_url "Parspack"                     "https://parspack.com/"
 
-          ARVAN_S3_HOSTS=(
-            "s3.ir-central1.arvanstorage.ir"
-            "s3.ir-northwest1.arvanstorage.ir"
-            "hot.ir-central1.arvanstorage.ir"
-            "s3.ir-thr-at1.arvanstorage.ir"
-            "s3.ir-tbz-sh1.arvanstorage.ir"
-            "storage.c2.liara.space"
-            "s3.thr1.sotoon.ir"
-          )
+          echo ""
+          echo "=== 4. GLOBAL BASELINE ==="
+          probe_url "Cloudflare R2"                "https://r2.cloudflarestorage.com/"
+          probe_url "Gofile Upload"                "https://upload.gofile.io/"
+          probe_url "Litterbox"                    "https://litterbox.catbox.moe/"
+          probe_url "tmpfiles.org"                 "https://tmpfiles.org/"
 
-          {
-            echo ""
-            echo "### Stability (3x GET) & 256 KB PUT Probe"
-            echo "| Endpoint | 3x GET Success | PUT 256KB HTTP | PUT Time (s) | PUT Snippet |"
-            echo "|---|---|---|---|---|"
-          } >> /tmp/probe_table.md
-
-          for host in "${ARVAN_S3_HOSTS[@]}"; do
-            ok_cnt=0
-            times=""
-            for i in 1 2 3; do
-              res=$(curl -sS -o /dev/null --max-time 10 -w "%{http_code}:%{time_total}" "https://${host}/" 2>/dev/null || echo "000:fail")
-              c="${res%%:*}"
-              t="${res#*:}"
-              if [ "$c" != "000" ]; then
-                ok_cnt=$((ok_cnt + 1))
-              fi
-              times="${times}${c}(${t}s) "
-            done
-
-            put_body="/tmp/put_${host}.txt"
-            put_err="/tmp/put_err_${host}.txt"
-            rm -f "$put_body" "$put_err"
-            put_res=$(curl -sS -X PUT --data-binary @/tmp/probe_256k.bin \
-              -H "Content-Type: application/octet-stream" \
-              -o "$put_body" --max-time 15 \
-              -w "%{http_code}|%{time_total}" \
-              "https://${host}/amodl-connectivity-probe/test-256k.bin" 2>"$put_err") || put_res="ERR|0"
-            IFS='|' read -r p_code p_tot <<< "$put_res"
-            if [ "$p_code" = "ERR" ]; then
-              p_snip=$(tr '\n\r|' '   ' < "$put_err" | cut -c1-80)
-            else
-              p_snip=$(tr '\n\r|' '   ' < "$put_body" | sed 's/  */ /g' | cut -c1-80)
-            fi
-            [ -z "$p_snip" ] && p_snip="-"
-
-            printf "%-36s | 3xGET=%d/3 [%s] | PUT=%-3s (%ss) | %s\n" \
-              "$host" "$ok_cnt" "$times" "$p_code" "$p_tot" "$p_snip"
-            echo "| \`$host\` | $ok_cnt/3 ($times) | \`$p_code\` | $p_tot | \`$p_snip\` |" >> /tmp/probe_table.md
-          done
-
-          cat /tmp/probe_table.md >> "$SUMMARY_FILE"
+          echo ""
+          echo "=== 5. QUICK TCP/TRACE CHECK TO TARGET BUCKET ==="
+          timeout 4 bash -c "echo > /dev/tcp/${BUCKET_HOST}/443" && echo "TCP 443: OPEN" || echo "TCP 443: FAILED/TIMEOUT"
+          timeout 4 bash -c "echo > /dev/tcp/${BUCKET_HOST}/80"  && echo "TCP 80:  OPEN" || echo "TCP 80:  FAILED/TIMEOUT"
+          echo "DONE"
