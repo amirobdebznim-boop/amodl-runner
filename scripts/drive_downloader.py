@@ -899,9 +899,10 @@ def send_via_bot_api(
                 time.sleep(wait_s)
                 last_err = RuntimeError(f"Telegram 429: {data.get('description', '')}")
                 continue
-            if resp.status_code >= 500 and attempt < 2:
+            api_err_code = int(data.get("error_code") or 0) if isinstance(data, dict) else 0
+            if (resp.status_code >= 500 or api_err_code >= 500) and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
-                last_err = RuntimeError(f"Telegram HTTP {resp.status_code}")
+                last_err = RuntimeError(f"Bot API HTTP {resp.status_code} ({api_err_code})")
                 continue
             raise RuntimeError(f"Bot API sendDocument failed: {resp.status_code} {data.get('description', '')}")
         except requests.RequestException as exc:

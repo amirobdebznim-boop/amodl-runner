@@ -9413,8 +9413,43 @@ fn format_temp_expiry_line(provider: &TempProvider, is_en: bool) -> String {
     }
 }
 
-fn send_document_timeout_secs(file_size: u64) -> u64 {
-    if file_size >= 25 * 1024 * 1024 { 120 } else { 60 }
+fn send_document_timeout_secs(file_size: u64, is_bale: bool) -> u64 {
+    if is_bale {
+        if file_size >= 25 * 1024 * 1024 { 150 } else { 90 }
+    } else if file_size >= 25 * 1024 * 1024 {
+        120
+    } else {
+        60
+    }
+}
+
+fn is_retryable_bot_upload_error(status_code: u16, api_error_code: Option<u64>) -> bool {
+    status_code == 429
+        || status_code >= 500
+        || api_error_code.is_some_and(|c| c == 429 || c >= 500)
+}
+
+fn format_upload_transport_error(e: &reqwest::Error) -> String {
+    let kind = if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect"
+    } else if e.is_body() {
+        "body"
+    } else {
+        "request"
+    };
+    let mut causes = Vec::new();
+    let mut cur = std::error::Error::source(e);
+    while let Some(src) = cur {
+        causes.push(src.to_string());
+        cur = src.source();
+    }
+    if causes.is_empty() {
+        format!("Direct file delivery exception ({kind})")
+    } else {
+        format!("Direct file delivery exception ({kind}): {}", causes.join(" -> "))
+    }
 }
 
 fn fallback_delivery_reason(is_en: bool, file_too_large: bool, tg_upload_failed: bool) -> &'static str {
@@ -9452,10 +9487,6 @@ async fn send_telegram_document(
         .and_then(|n| n.to_str())
         .unwrap_or("chapter.zip")
         .to_string();
-    let Some(part) = build_file_part(archive_path, &file_name, "application/octet-stream").await
-    else {
-        return Err("Failed to open archive for bot upload".to_string());
-    };
     let final_caption = if is_bale {
         html_to_bale_markdown(caption)
     } else {
@@ -9466,40 +9497,107 @@ async fn send_telegram_document(
     } else {
         reply_markup.clone()
     };
-    let mut form = multipart::Form::new()
-        .text("chat_id", chat_id.to_string())
-        .text("caption", final_caption)
-        .text("reply_markup", final_markup.to_string())
-        .part("document", part);
-    if !is_bale {
-        form = form.text("parse_mode", "HTML");
-    }
+    let markup_str = final_markup.to_string();
 
-    let resp = client
-        .post(bot_api_url(api_base, bot_token, "sendDocument"))
-        .multipart(form)
-        .timeout(Duration::from_secs(send_document_timeout_secs(file_size)))
-        .send()
-        .await
-        .map_err(|e| format!("Direct file delivery exception: {e}"))?;
+    // Bale's tapi.bale.ai advertises h2 with a 64 KB stream window that throttles/stalls
+    // multi-MB uploads over high-RTT US->Iran links and reused progress sockets.
+    let bale_client = if is_bale {
+        Client::builder()
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_nodelay(true)
+            .build()
+            .ok()
+    } else {
+        None
+    };
+    let upload_client = bale_client.as_ref().unwrap_or(client);
+    let max_attempts: usize = if is_bale { 3 } else { 2 };
+    let timeout_secs = send_document_timeout_secs(file_size, is_bale);
+    let url = bot_api_url(api_base, bot_token, "sendDocument");
+    let mut last_err = String::new();
 
-    let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
-    if status.is_success() {
-        if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
-            if v.get("ok").and_then(|b| b.as_bool()) != Some(false) {
-                let msg_id = v.pointer("/result/message_id").and_then(|m| m.as_i64());
-                let file_id = v
-                    .pointer("/result/document/file_id")
-                    .and_then(|f| f.as_str())
-                    .map(|s| s.to_string());
-                return Ok((msg_id, file_id));
-            }
-        } else {
-            return Ok((None, None));
+    for attempt in 0..max_attempts {
+        let Some(part) = build_file_part(archive_path, &file_name, "application/octet-stream").await
+        else {
+            return Err("Failed to open archive for bot upload".to_string());
+        };
+        let mut form = multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("caption", final_caption.clone())
+            .text("reply_markup", markup_str.clone())
+            .part("document", part);
+        if !is_bale {
+            form = form.text("parse_mode", "HTML");
         }
+
+        let resp = match upload_client
+            .post(&url)
+            .multipart(form)
+            .timeout(Duration::from_secs(timeout_secs))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format_upload_transport_error(&e);
+                if attempt + 1 < max_attempts {
+                    eprintln!(
+                        "Bot upload attempt {}/{max_attempts} failed ({file_size} bytes): {last_err}; retrying...",
+                        attempt + 1
+                    );
+                    tokio::time::sleep(Duration::from_millis(1500 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        };
+
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        let parsed = serde_json::from_str::<Value>(&body_text).ok();
+        if status.is_success() {
+            if let Some(ref v) = parsed {
+                if v.get("ok").and_then(|b| b.as_bool()) != Some(false) {
+                    let msg_id = v.pointer("/result/message_id").and_then(|m| m.as_i64());
+                    let file_id = v
+                        .pointer("/result/document/file_id")
+                        .and_then(|f| f.as_str())
+                        .map(|s| s.to_string());
+                    return Ok((msg_id, file_id));
+                }
+            } else {
+                return Ok((None, None));
+            }
+        }
+
+        let api_err_code = parsed
+            .as_ref()
+            .and_then(|v| v.get("error_code"))
+            .and_then(|c| c.as_u64());
+        let retry_after = parsed
+            .as_ref()
+            .and_then(|v| v.pointer("/parameters/retry_after"))
+            .and_then(|r| r.as_u64());
+        last_err = format!(
+            "Bot upload failed ({file_size} bytes, HTTP {}): {body_text}",
+            status.as_u16()
+        );
+        if is_retryable_bot_upload_error(status.as_u16(), api_err_code)
+            && attempt + 1 < max_attempts
+        {
+            eprintln!(
+                "Bot upload attempt {}/{max_attempts} failed: {last_err}; retrying...",
+                attempt + 1
+            );
+            let wait_secs = retry_after.unwrap_or(2 * (attempt as u64 + 1)).min(15);
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            continue;
+        }
+        return Err(last_err);
     }
-    Err(format!("Bot upload failed ({file_size} bytes): {body_text}"))
+    Err(last_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11694,8 +11792,16 @@ mod tests {
 
     #[test]
     fn test_temp_upload_helpers_and_keyboard() {
-        assert_eq!(send_document_timeout_secs(7 * 1024 * 1024), 60);
-        assert_eq!(send_document_timeout_secs(30 * 1024 * 1024), 120);
+        assert_eq!(send_document_timeout_secs(7 * 1024 * 1024, false), 60);
+        assert_eq!(send_document_timeout_secs(30 * 1024 * 1024, false), 120);
+        assert_eq!(send_document_timeout_secs(14 * 1024 * 1024, true), 90);
+        assert_eq!(send_document_timeout_secs(30 * 1024 * 1024, true), 150);
+        assert!(is_retryable_bot_upload_error(500, Some(500)));
+        assert!(is_retryable_bot_upload_error(200, Some(500)));
+        assert!(is_retryable_bot_upload_error(429, Some(429)));
+        assert!(is_retryable_bot_upload_error(502, None));
+        assert!(!is_retryable_bot_upload_error(400, Some(400)));
+        assert!(!is_retryable_bot_upload_error(413, Some(413)));
         assert_eq!(
             fallback_delivery_reason(true, false, true),
             "Due to a Telegram direct upload error or timeout"
