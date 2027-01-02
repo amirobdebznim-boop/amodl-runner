@@ -9415,7 +9415,7 @@ fn format_temp_expiry_line(provider: &TempProvider, is_en: bool) -> String {
 
 fn send_document_timeout_secs(file_size: u64, is_bale: bool) -> u64 {
     if is_bale {
-        if file_size >= 25 * 1024 * 1024 { 150 } else { 90 }
+        if file_size >= 25 * 1024 * 1024 { 45 } else { 35 }
     } else if file_size >= 25 * 1024 * 1024 {
         120
     } else {
@@ -9423,7 +9423,15 @@ fn send_document_timeout_secs(file_size: u64, is_bale: bool) -> u64 {
     }
 }
 
-fn is_retryable_bot_upload_error(status_code: u16, api_error_code: Option<u64>) -> bool {
+fn is_retryable_bot_upload_error(
+    status_code: u16,
+    api_error_code: Option<u64>,
+    is_bale: bool,
+) -> bool {
+    // On Bale, HTTP 504 means nginx already waited 60s on Bale's storage backend; fall back fast.
+    if is_bale && (status_code == 504 || api_error_code == Some(504)) {
+        return false;
+    }
     status_code == 429
         || status_code >= 500
         || api_error_code.is_some_and(|c| c == 429 || c >= 500)
@@ -9473,8 +9481,7 @@ fn fallback_delivery_reason(is_en: bool, file_too_large: bool, tg_upload_failed:
 #[allow(clippy::too_many_arguments)]
 async fn send_telegram_document(
     client: &Client,
-    api_base: &str,
-    is_bale: bool,
+    progress: &TelegramProgress,
     bot_token: &str,
     chat_id: &str,
     archive_path: &Path,
@@ -9482,6 +9489,7 @@ async fn send_telegram_document(
     caption: &str,
     reply_markup: &Value,
 ) -> Result<(Option<i64>, Option<String>), String> {
+    let is_bale = progress.is_bale;
     let file_name = archive_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -9513,12 +9521,29 @@ async fn send_telegram_document(
         None
     };
     let upload_client = bale_client.as_ref().unwrap_or(client);
-    let max_attempts: usize = if is_bale { 3 } else { 2 };
+    let max_attempts: usize = 2;
     let timeout_secs = send_document_timeout_secs(file_size, is_bale);
-    let url = bot_api_url(api_base, bot_token, "sendDocument");
+    let url = bot_api_url(&progress.api_base, bot_token, "sendDocument");
+    let upload_started = Instant::now();
     let mut last_err = String::new();
 
     for attempt in 0..max_attempts {
+        if attempt > 0 {
+            let retry_stage = if progress.is_en {
+                format!(
+                    "🔄 {} server busy — retrying upload ({}/{max_attempts})...",
+                    if is_bale { "Bale" } else { "Telegram" },
+                    attempt + 1
+                )
+            } else {
+                format!(
+                    "🔄 سرور {} شلوغ است؛ تلاش {} از {max_attempts} برای ارسال مستقیم فایل...",
+                    if is_bale { "بله" } else { "تلگرام" },
+                    attempt + 1
+                )
+            };
+            progress.update(client, &retry_stage, 96, true).await;
+        }
         let Some(part) = build_file_part(archive_path, &file_name, "application/octet-stream").await
         else {
             return Err("Failed to open archive for bot upload".to_string());
@@ -9532,22 +9557,28 @@ async fn send_telegram_document(
             form = form.text("parse_mode", "HTML");
         }
 
+        let attempt_timeout = if is_bale && attempt > 0 {
+            timeout_secs.min(45u64.saturating_sub(upload_started.elapsed().as_secs()).max(20))
+        } else {
+            timeout_secs
+        };
         let resp = match upload_client
             .post(&url)
             .multipart(form)
-            .timeout(Duration::from_secs(timeout_secs))
+            .timeout(Duration::from_secs(attempt_timeout))
             .send()
             .await
         {
             Ok(r) => r,
             Err(e) => {
                 last_err = format_upload_transport_error(&e);
-                if attempt + 1 < max_attempts {
+                let can_retry = attempt + 1 < max_attempts && !(is_bale && e.is_timeout());
+                if can_retry {
                     eprintln!(
                         "Bot upload attempt {}/{max_attempts} failed ({file_size} bytes): {last_err}; retrying...",
                         attempt + 1
                     );
-                    tokio::time::sleep(Duration::from_millis(1500 * (attempt as u64 + 1))).await;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
                     continue;
                 }
                 return Err(last_err);
@@ -9584,14 +9615,14 @@ async fn send_telegram_document(
             "Bot upload failed ({file_size} bytes, HTTP {}): {body_text}",
             status.as_u16()
         );
-        if is_retryable_bot_upload_error(status.as_u16(), api_err_code)
+        if is_retryable_bot_upload_error(status.as_u16(), api_err_code, is_bale)
             && attempt + 1 < max_attempts
         {
             eprintln!(
                 "Bot upload attempt {}/{max_attempts} failed: {last_err}; retrying...",
                 attempt + 1
             );
-            let wait_secs = retry_after.unwrap_or(2 * (attempt as u64 + 1)).min(15);
+            let wait_secs = retry_after.unwrap_or(2).min(if is_bale { 5 } else { 15 });
             tokio::time::sleep(Duration::from_secs(wait_secs)).await;
             continue;
         }
@@ -9653,8 +9684,7 @@ async fn deliver_to_telegram(
         let (tg_res, temp_res) = tokio::join!(
             send_telegram_document(
                 client,
-                &progress.api_base,
-                progress.is_bale,
+                progress,
                 bot_token,
                 chat_id,
                 archive_path,
@@ -11794,14 +11824,16 @@ mod tests {
     fn test_temp_upload_helpers_and_keyboard() {
         assert_eq!(send_document_timeout_secs(7 * 1024 * 1024, false), 60);
         assert_eq!(send_document_timeout_secs(30 * 1024 * 1024, false), 120);
-        assert_eq!(send_document_timeout_secs(14 * 1024 * 1024, true), 90);
-        assert_eq!(send_document_timeout_secs(30 * 1024 * 1024, true), 150);
-        assert!(is_retryable_bot_upload_error(500, Some(500)));
-        assert!(is_retryable_bot_upload_error(200, Some(500)));
-        assert!(is_retryable_bot_upload_error(429, Some(429)));
-        assert!(is_retryable_bot_upload_error(502, None));
-        assert!(!is_retryable_bot_upload_error(400, Some(400)));
-        assert!(!is_retryable_bot_upload_error(413, Some(413)));
+        assert_eq!(send_document_timeout_secs(14 * 1024 * 1024, true), 35);
+        assert_eq!(send_document_timeout_secs(30 * 1024 * 1024, true), 45);
+        assert!(is_retryable_bot_upload_error(500, Some(500), true));
+        assert!(is_retryable_bot_upload_error(200, Some(500), true));
+        assert!(is_retryable_bot_upload_error(429, Some(429), true));
+        assert!(is_retryable_bot_upload_error(502, None, true));
+        assert!(!is_retryable_bot_upload_error(504, None, true));
+        assert!(is_retryable_bot_upload_error(504, None, false));
+        assert!(!is_retryable_bot_upload_error(400, Some(400), true));
+        assert!(!is_retryable_bot_upload_error(413, Some(413), true));
         assert_eq!(
             fallback_delivery_reason(true, false, true),
             "Due to a Telegram direct upload error or timeout"

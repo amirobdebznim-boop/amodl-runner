@@ -873,7 +873,9 @@ def send_via_bot_api(
     reply_markup: dict[str, Any],
 ) -> tuple[int | None, str | None]:
     last_err: Exception | None = None
-    for attempt in range(3):
+    max_attempts = 2 if IS_BALE else 3
+    read_timeout = 40 if IS_BALE else 180
+    for attempt in range(max_attempts):
         try:
             with file_path.open("rb") as fh:
                 form_data: dict[str, str] = {
@@ -887,29 +889,30 @@ def send_via_bot_api(
                     f"{TG_API_BASE}{bot_token}/sendDocument",
                     data=form_data,
                     files={"document": (file_path.name, fh, "application/octet-stream")},
-                    timeout=(15, 180),
+                    timeout=(15, read_timeout),
                 )
             data = resp.json() if resp.content else {}
             if resp.ok and data.get("ok"):
                 msg_id = data.get("result", {}).get("message_id")
                 file_id = data.get("result", {}).get("document", {}).get("file_id")
                 return msg_id, file_id
-            if resp.status_code == 429:
-                wait_s = min(15, max(1, int(data.get("parameters", {}).get("retry_after", 2))))
+            if resp.status_code == 429 and attempt + 1 < max_attempts:
+                wait_s = min(5 if IS_BALE else 15, max(1, int(data.get("parameters", {}).get("retry_after", 2))))
                 time.sleep(wait_s)
-                last_err = RuntimeError(f"Telegram 429: {data.get('description', '')}")
+                last_err = RuntimeError(f"Bot API 429: {data.get('description', '')}")
                 continue
             api_err_code = int(data.get("error_code") or 0) if isinstance(data, dict) else 0
-            if (resp.status_code >= 500 or api_err_code >= 500) and attempt < 2:
+            if (resp.status_code >= 500 or api_err_code >= 500) and not (IS_BALE and resp.status_code == 504) and attempt + 1 < max_attempts:
                 time.sleep(1.5 * (attempt + 1))
                 last_err = RuntimeError(f"Bot API HTTP {resp.status_code} ({api_err_code})")
                 continue
             raise RuntimeError(f"Bot API sendDocument failed: {resp.status_code} {data.get('description', '')}")
         except requests.RequestException as exc:
             last_err = exc
-            if attempt < 2:
+            if attempt + 1 < max_attempts and not (IS_BALE and isinstance(exc, requests.Timeout)):
                 time.sleep(1.5 * (attempt + 1))
                 continue
+            break
     raise last_err or RuntimeError("Bot API sendDocument failed")
 
 
