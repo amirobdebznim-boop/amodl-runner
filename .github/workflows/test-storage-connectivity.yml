@@ -1,0 +1,138 @@
+name: Test Storage Connectivity (Arvan & S3)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe-storage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe ArvanCloud and S3 endpoints from GitHub Actions
+        run: |
+          set -u
+
+          echo "=== Runner Network Identity ==="
+          curl -sS --max-time 8 https://ipinfo.io/json || true
+          echo ""
+          echo "UTC Time: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          echo ""
+
+          HOSTS=(
+            "s3.ir-central1.arvanstorage.ir|Arvan S3 Central (Simin unified)|s3"
+            "s3.ir-northwest1.arvanstorage.ir|Arvan S3 North-West (Shahriar unified)|s3"
+            "hot.ir-central1.arvanstorage.ir|Arvan S3 Bamdad (Hi-Ops)|s3"
+            "s3.ir-thr-at1.arvanstorage.ir|Arvan S3 Simin (legacy)|s3"
+            "s3.ir-tbz-sh1.arvanstorage.ir|Arvan S3 Shahriar (legacy)|s3"
+            "storage.arvanapis.ir|Arvan Storage Mgmt API|web"
+            "napi.arvancloud.ir|Arvan Panel API|web"
+            "www.arvancloud.ir|Arvan Main Website|web"
+            "storage.c2.liara.space|Liara S3 (c2 .space)|s3"
+            "storage.iran.liara.space|Liara S3 (iran .space)|s3"
+            "storage.c2.liara.site|Liara S3 (c2 .site)|s3"
+            "s3.thr1.sotoon.ir|Sotoon S3 (Neda thr1)|s3"
+            "s3.thr2.sotoon.ir|Sotoon S3 (Afra thr2)|s3"
+            "parspack.com|Parspack Main|web"
+            "r2.cloudflarestorage.com|Cloudflare R2 (baseline)|s3"
+            "upload.gofile.io|Gofile (current primary)|web"
+            "litterbox.catbox.moe|Litterbox (current fallback)|web"
+            "tmpfiles.org|tmpfiles.org (current fallback)|web"
+          )
+
+          SUMMARY_FILE="$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Storage Connectivity Probe from GitHub Actions (\`ubuntu-latest\`)"
+            echo ""
+            echo "| Endpoint | Label | DNS IP | ICMP | HTTP | TCP (s) | TLS (s) | TTFB (s) | Total (s) | Response Snippet |"
+            echo "|---|---|---|---|---|---|---|---|---|---|"
+          } > /tmp/probe_table.md
+
+          echo "=== Endpoint Matrix (DNS + ICMP + HTTPS GET) ==="
+          for entry in "${HOSTS[@]}"; do
+            IFS='|' read -r host label kind <<< "$entry"
+            ip=$(dig +short A "$host" | grep -E '^[0-9]+\.' | head -n 1)
+            [ -z "$ip" ] && ip="NXDOMAIN"
+
+            icmp="blocked/timeout"
+            if [ "$ip" != "NXDOMAIN" ]; then
+              if ping_out=$(ping -c 1 -W 2 "$host" 2>&1); then
+                rtt=$(echo "$ping_out" | grep -oE 'time=[0-9.]+ ms' | head -n 1)
+                icmp="${rtt:-ok}"
+              fi
+            fi
+
+            body_file="/tmp/body_${host}.txt"
+            rm -f "$body_file"
+            metrics=$(curl -sS -o "$body_file" --max-time 12 \
+              -w "%{http_code}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}" \
+              "https://${host}/" 2>/tmp/err_${host}.txt) || metrics="ERR|0|0|0|0"
+
+            IFS='|' read -r code t_conn t_tls t_ttfb t_tot <<< "$metrics"
+            if [ "$code" = "ERR" ]; then
+              snippet=$(tr '\n\r|' '   ' < "/tmp/err_${host}.txt" | cut -c1-80)
+            else
+              snippet=$(tr '\n\r|' '   ' < "$body_file" | sed 's/  */ /g' | cut -c1-80)
+            fi
+            [ -z "$snippet" ] && snippet="-"
+
+            printf "%-36s | IP=%-15s | HTTP=%-3s | conn=%-6s tls=%-6s ttfb=%-6s tot=%-6s | %s\n" \
+              "$host" "$ip" "$code" "$t_conn" "$t_tls" "$t_ttfb" "$t_tot" "$snippet"
+            echo "| \`$host\` | $label | \`$ip\` | $icmp | \`$code\` | $t_conn | $t_tls | $t_ttfb | $t_tot | \`$snippet\` |" >> /tmp/probe_table.md
+          done
+
+          echo ""
+          echo "=== Arvan S3 Stability (3x GET) & 256KB PUT Probe ==="
+          dd if=/dev/zero of=/tmp/probe_256k.bin bs=1024 count=256 status=none
+
+          ARVAN_S3_HOSTS=(
+            "s3.ir-central1.arvanstorage.ir"
+            "s3.ir-northwest1.arvanstorage.ir"
+            "hot.ir-central1.arvanstorage.ir"
+            "s3.ir-thr-at1.arvanstorage.ir"
+            "s3.ir-tbz-sh1.arvanstorage.ir"
+            "storage.c2.liara.space"
+            "s3.thr1.sotoon.ir"
+          )
+
+          {
+            echo ""
+            echo "### Stability (3x GET) & 256 KB PUT Probe"
+            echo "| Endpoint | 3x GET Success | PUT 256KB HTTP | PUT Time (s) | PUT Snippet |"
+            echo "|---|---|---|---|---|"
+          } >> /tmp/probe_table.md
+
+          for host in "${ARVAN_S3_HOSTS[@]}"; do
+            ok_cnt=0
+            times=""
+            for i in 1 2 3; do
+              res=$(curl -sS -o /dev/null --max-time 10 -w "%{http_code}:%{time_total}" "https://${host}/" 2>/dev/null || echo "000:fail")
+              c="${res%%:*}"
+              t="${res#*:}"
+              if [ "$c" != "000" ]; then
+                ok_cnt=$((ok_cnt + 1))
+              fi
+              times="${times}${c}(${t}s) "
+            done
+
+            put_body="/tmp/put_${host}.txt"
+            put_err="/tmp/put_err_${host}.txt"
+            rm -f "$put_body" "$put_err"
+            put_res=$(curl -sS -X PUT --data-binary @/tmp/probe_256k.bin \
+              -H "Content-Type: application/octet-stream" \
+              -o "$put_body" --max-time 15 \
+              -w "%{http_code}|%{time_total}" \
+              "https://${host}/amodl-connectivity-probe/test-256k.bin" 2>"$put_err") || put_res="ERR|0"
+            IFS='|' read -r p_code p_tot <<< "$put_res"
+            if [ "$p_code" = "ERR" ]; then
+              p_snip=$(tr '\n\r|' '   ' < "$put_err" | cut -c1-80)
+            else
+              p_snip=$(tr '\n\r|' '   ' < "$put_body" | sed 's/  */ /g' | cut -c1-80)
+            fi
+            [ -z "$p_snip" ] && p_snip="-"
+
+            printf "%-36s | 3xGET=%d/3 [%s] | PUT=%-3s (%ss) | %s\n" \
+              "$host" "$ok_cnt" "$times" "$p_code" "$p_tot" "$p_snip"
+            echo "| \`$host\` | $ok_cnt/3 ($times) | \`$p_code\` | $p_tot | \`$p_snip\` |" >> /tmp/probe_table.md
+          done
+
+          cat /tmp/probe_table.md >> "$SUMMARY_FILE"
