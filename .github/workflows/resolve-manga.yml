@@ -16,9 +16,14 @@ on:
         required: false
         default: ''
         type: string
+      platform:
+        description: 'Target bot platform (telegram or bale)'
+        required: false
+        default: 'telegram'
+        type: string
 
 concurrency:
-  group: resolve-${{ inputs.chat_id }}
+  group: resolve-${{ inputs.platform || 'telegram' }}-${{ inputs.chat_id }}
   cancel-in-progress: true
 
 jobs:
@@ -49,15 +54,22 @@ jobs:
 
       - name: Resolve manga metadata and callback worker
         env:
+          PLATFORM: ${{ inputs.platform || 'telegram' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          BALE_BOT_TOKEN: ${{ secrets.BALE_BOT_TOKEN }}
+          BOT_API_BASE: ${{ inputs.platform == 'bale' && 'https://tapi.bale.ai' || 'https://api.telegram.org' }}
+          WORKER_BASE_URL: ${{ inputs.platform == 'bale' && 'https://amodl-bale-worker.ab0li-4zmmali.workers.dev' || 'https://amodl-telegram-worker.ab0li-4zmmali.workers.dev' }}
           CHAT_ID: ${{ inputs.chat_id }}
           MANGA_URL: ${{ inputs.manga_url }}
           STATUS_MSG_ID: ${{ inputs.status_msg_id }}
         run: |
+          if [ "$PLATFORM" = "bale" ]; then
+            export TELEGRAM_BOT_TOKEN="$BALE_BOT_TOKEN"
+          fi
           chmod +x ./bin/telegram_downloader
           ./bin/telegram_downloader \
             --resolve-manga \
             --chat-id "$CHAT_ID" \
             --chapter-url "$MANGA_URL" \
             --status-msg-id "$STATUS_MSG_ID" \
-            --callback-url "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/resolve-callback"
+            --callback-url "${WORKER_BASE_URL}/api/resolve-callback"

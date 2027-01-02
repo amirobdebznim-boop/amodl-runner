@@ -199,6 +199,9 @@ struct Args {
     #[arg(long, env = "TELEGRAM_BOT_TOKEN", default_value = "")]
     bot_token: String,
 
+    #[arg(long, env = "BOT_API_BASE", default_value = "https://api.telegram.org")]
+    api_base: String,
+
     #[arg(long, env = "GOFILE_API_TOKEN", default_value = "")]
     gofile_token: String,
 
@@ -8063,7 +8066,106 @@ async fn get_chapter_page_urls(
 // 2. Live Telegram Progress Tracker
 // ─────────────────────────────────────────────────────────────────────────────
 
+fn normalize_bot_api_base(api_base: &str) -> String {
+    let trimmed = api_base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        "https://api.telegram.org".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn bot_api_url(api_base: &str, bot_token: &str, method: &str) -> String {
+    format!("{}/bot{bot_token}/{method}", normalize_bot_api_base(api_base))
+}
+
+fn is_bale_api_base(api_base: &str) -> bool {
+    api_base.to_ascii_lowercase().contains("bale.ai")
+}
+
+fn html_to_bale_markdown(html: &str) -> String {
+    if html.is_empty() {
+        return String::new();
+    }
+    let tg_emoji_re = Regex::new(r"(?is)<tg-emoji\b[^>]*>(.*?)</tg-emoji>").unwrap();
+    let link_re = Regex::new(r#"(?is)<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>"#).unwrap();
+    let code_re = Regex::new(r"(?i)</?code\b[^>]*>").unwrap();
+    let bold_re = Regex::new(r"(?is)<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>").unwrap();
+    let italic_re = Regex::new(r"(?is)<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>").unwrap();
+    let tag_re = Regex::new(r"</?[a-zA-Z][^>]*>").unwrap();
+
+    let out = tg_emoji_re.replace_all(html, "$1");
+    let out = link_re.replace_all(&out, |caps: &regex::Captures| {
+        let href = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let raw_label = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let label = tag_re.replace_all(raw_label, "").trim().to_string();
+        if label.is_empty() || label == href {
+            href.to_string()
+        } else {
+            format!("[{label}]({href})")
+        }
+    });
+    let out = code_re.replace_all(&out, "");
+    let out = bold_re.replace_all(&out, |caps: &regex::Captures| {
+        let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if inner.trim().is_empty() {
+            inner.to_string()
+        } else {
+            format!("*{}*", inner.trim())
+        }
+    });
+    let out = italic_re.replace_all(&out, |caps: &regex::Captures| {
+        let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if inner.trim().is_empty() {
+            inner.to_string()
+        } else {
+            format!("_{}_", inner.trim())
+        }
+    });
+    let out = tag_re.replace_all(&out, "");
+    out.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn sanitize_markup_for_bale(markup: &Value) -> Value {
+    let Some(rows) = markup.get("inline_keyboard").and_then(|v| v.as_array()) else {
+        return markup.clone();
+    };
+    let clean_rows: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let btns: Vec<Value> = row
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|btn| {
+                            let mut obj = serde_json::Map::new();
+                            if let Some(t) = btn.get("text") {
+                                obj.insert("text".to_string(), t.clone());
+                            }
+                            if let Some(cb) = btn.get("callback_data") {
+                                obj.insert("callback_data".to_string(), cb.clone());
+                            }
+                            if let Some(u) = btn.get("url") {
+                                obj.insert("url".to_string(), u.clone());
+                            }
+                            Value::Object(obj)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Value::Array(btns)
+        })
+        .collect();
+    json!({ "inline_keyboard": clean_rows })
+}
+
 struct TelegramProgress {
+    api_base: String,
+    is_bale: bool,
     bot_token: String,
     chat_id: String,
     status_msg_id: Option<i64>,
@@ -8089,6 +8191,8 @@ impl TelegramProgress {
     ) -> Self {
         let msg_id = status_msg_id.trim().parse::<i64>().ok();
         Self {
+            api_base: "https://api.telegram.org".to_string(),
+            is_bale: false,
             bot_token,
             chat_id,
             status_msg_id: msg_id,
@@ -8098,6 +8202,29 @@ impl TelegramProgress {
             job_id,
             is_en: lang.eq_ignore_ascii_case("en"),
             last_update: Mutex::new(None),
+        }
+    }
+
+    fn with_api_base(mut self, api_base: String) -> Self {
+        let norm = normalize_bot_api_base(&api_base);
+        self.is_bale = is_bale_api_base(&norm);
+        self.api_base = norm;
+        self
+    }
+
+    fn format_text(&self, html: &str) -> String {
+        if self.is_bale {
+            html_to_bale_markdown(html)
+        } else {
+            html.to_string()
+        }
+    }
+
+    fn format_markup(&self, markup: &Value) -> Value {
+        if self.is_bale {
+            sanitize_markup_for_bale(markup)
+        } else {
+            markup.clone()
         }
     }
 
@@ -8140,17 +8267,17 @@ impl TelegramProgress {
             )
         };
 
+        let mut payload = json!({
+            "chat_id": self.chat_id,
+            "message_id": msg_id,
+            "text": self.format_text(&text)
+        });
+        if !self.is_bale {
+            payload["parse_mode"] = json!("HTML");
+        }
         let _ = client
-            .post(format!(
-                "https://api.telegram.org/bot{}/editMessageText",
-                self.bot_token
-            ))
-            .json(&json!({
-                "chat_id": self.chat_id,
-                "message_id": msg_id,
-                "text": text,
-                "parse_mode": "HTML"
-            }))
+            .post(bot_api_url(&self.api_base, &self.bot_token, "editMessageText"))
+            .json(&payload)
             .timeout(Duration::from_secs(5))
             .send()
             .await;
@@ -8171,21 +8298,22 @@ impl TelegramProgress {
             "callback_data": "p:home"
         })]);
 
-        let reply_markup = json!({ "inline_keyboard": keyboard });
+        let reply_markup = self.format_markup(&json!({ "inline_keyboard": keyboard }));
+        let formatted_error = self.format_text(error_text);
 
         if let Some(msg_id) = self.status_msg_id {
+            let mut edit_payload = json!({
+                "chat_id": self.chat_id,
+                "message_id": msg_id,
+                "text": formatted_error,
+                "reply_markup": reply_markup
+            });
+            if !self.is_bale {
+                edit_payload["parse_mode"] = json!("HTML");
+            }
             if let Ok(res) = client
-                .post(format!(
-                    "https://api.telegram.org/bot{}/editMessageText",
-                    self.bot_token
-                ))
-                .json(&json!({
-                    "chat_id": self.chat_id,
-                    "message_id": msg_id,
-                    "text": error_text,
-                    "parse_mode": "HTML",
-                    "reply_markup": reply_markup
-                }))
+                .post(bot_api_url(&self.api_base, &self.bot_token, "editMessageText"))
+                .json(&edit_payload)
                 .timeout(Duration::from_secs(5))
                 .send()
                 .await
@@ -8196,17 +8324,17 @@ impl TelegramProgress {
             }
         }
 
+        let mut send_payload = json!({
+            "chat_id": self.chat_id,
+            "text": formatted_error,
+            "reply_markup": reply_markup
+        });
+        if !self.is_bale {
+            send_payload["parse_mode"] = json!("HTML");
+        }
         let _ = client
-            .post(format!(
-                "https://api.telegram.org/bot{}/sendMessage",
-                self.bot_token
-            ))
-            .json(&json!({
-                "chat_id": self.chat_id,
-                "text": error_text,
-                "parse_mode": "HTML",
-                "reply_markup": reply_markup
-            }))
+            .post(bot_api_url(&self.api_base, &self.bot_token, "sendMessage"))
+            .json(&send_payload)
             .timeout(Duration::from_secs(5))
             .send()
             .await;
@@ -8217,10 +8345,7 @@ impl TelegramProgress {
             return;
         };
         let _ = client
-            .post(format!(
-                "https://api.telegram.org/bot{}/deleteMessage",
-                self.bot_token
-            ))
+            .post(bot_api_url(&self.api_base, &self.bot_token, "deleteMessage"))
             .json(&json!({
                 "chat_id": self.chat_id,
                 "message_id": msg_id
@@ -9310,8 +9435,11 @@ fn fallback_delivery_reason(is_en: bool, file_too_large: bool, tg_upload_failed:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_telegram_document(
     client: &Client,
+    api_base: &str,
+    is_bale: bool,
     bot_token: &str,
     chat_id: &str,
     archive_path: &Path,
@@ -9326,17 +9454,29 @@ async fn send_telegram_document(
         .to_string();
     let Some(part) = build_file_part(archive_path, &file_name, "application/octet-stream").await
     else {
-        return Err("Failed to open archive for Telegram upload".to_string());
+        return Err("Failed to open archive for bot upload".to_string());
     };
-    let form = multipart::Form::new()
+    let final_caption = if is_bale {
+        html_to_bale_markdown(caption)
+    } else {
+        caption.to_string()
+    };
+    let final_markup = if is_bale {
+        sanitize_markup_for_bale(reply_markup)
+    } else {
+        reply_markup.clone()
+    };
+    let mut form = multipart::Form::new()
         .text("chat_id", chat_id.to_string())
-        .text("caption", caption.to_string())
-        .text("parse_mode", "HTML")
-        .text("reply_markup", reply_markup.to_string())
+        .text("caption", final_caption)
+        .text("reply_markup", final_markup.to_string())
         .part("document", part);
+    if !is_bale {
+        form = form.text("parse_mode", "HTML");
+    }
 
     let resp = client
-        .post(format!("https://api.telegram.org/bot{bot_token}/sendDocument"))
+        .post(bot_api_url(api_base, bot_token, "sendDocument"))
         .multipart(form)
         .timeout(Duration::from_secs(send_document_timeout_secs(file_size)))
         .send()
@@ -9359,7 +9499,7 @@ async fn send_telegram_document(
             return Ok((None, None));
         }
     }
-    Err(format!("Telegram upload failed ({file_size} bytes): {body_text}"))
+    Err(format!("Bot upload failed ({file_size} bytes): {body_text}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9415,6 +9555,8 @@ async fn deliver_to_telegram(
         let (tg_res, temp_res) = tokio::join!(
             send_telegram_document(
                 client,
+                &progress.api_base,
+                progress.is_bale,
                 bot_token,
                 chat_id,
                 archive_path,
@@ -9450,13 +9592,11 @@ async fn deliver_to_telegram(
                     };
                     if let Some(reply_markup) = updated_markup {
                         let _ = client
-                            .post(format!(
-                                "https://api.telegram.org/bot{bot_token}/editMessageReplyMarkup"
-                            ))
+                            .post(bot_api_url(&progress.api_base, bot_token, "editMessageReplyMarkup"))
                             .json(&json!({
                                 "chat_id": chat_id,
                                 "message_id": msg_id,
-                                "reply_markup": reply_markup
+                                "reply_markup": progress.format_markup(&reply_markup)
                             }))
                             .timeout(Duration::from_secs(5))
                             .send()
@@ -9511,7 +9651,12 @@ async fn deliver_to_telegram(
 
     let link_url = upload.url.clone();
     let expiry_text = format_temp_expiry_line(&upload.provider, is_en);
-    let reason_text = fallback_delivery_reason(is_en, file_too_large, tg_upload_failed);
+    let raw_reason = fallback_delivery_reason(is_en, file_too_large, tg_upload_failed);
+    let reason_text = if progress.is_bale {
+        raw_reason.replace("تلگرام", "بله").replace("Telegram", "Bale")
+    } else {
+        raw_reason.to_string()
+    };
 
     let msg_text = if is_en {
         format!(
@@ -9540,20 +9685,22 @@ async fn deliver_to_telegram(
         "icon_custom_emoji_id": "5305757775752620395",
         "callback_data": "p:home"
     })]);
-    let keyboard = json!({ "inline_keyboard": rows });
+    let keyboard = progress.format_markup(&json!({ "inline_keyboard": rows }));
+    let final_msg_text = progress.format_text(&msg_text);
 
     if let Some(msg_id) = progress.status_msg_id {
+        let mut edit_payload = json!({
+            "chat_id": chat_id,
+            "message_id": msg_id,
+            "text": final_msg_text,
+            "reply_markup": keyboard
+        });
+        if !progress.is_bale {
+            edit_payload["parse_mode"] = json!("HTML");
+        }
         if let Ok(res) = client
-            .post(format!(
-                "https://api.telegram.org/bot{bot_token}/editMessageText"
-            ))
-            .json(&json!({
-                "chat_id": chat_id,
-                "message_id": msg_id,
-                "text": msg_text,
-                "parse_mode": "HTML",
-                "reply_markup": keyboard
-            }))
+            .post(bot_api_url(&progress.api_base, bot_token, "editMessageText"))
+            .json(&edit_payload)
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -9564,16 +9711,17 @@ async fn deliver_to_telegram(
         }
     }
 
+    let mut send_payload = json!({
+        "chat_id": chat_id,
+        "text": final_msg_text,
+        "reply_markup": keyboard
+    });
+    if !progress.is_bale {
+        send_payload["parse_mode"] = json!("HTML");
+    }
     match client
-        .post(format!(
-            "https://api.telegram.org/bot{bot_token}/sendMessage"
-        ))
-        .json(&json!({
-            "chat_id": chat_id,
-            "text": msg_text,
-            "parse_mode": "HTML",
-            "reply_markup": keyboard
-        }))
+        .post(bot_api_url(&progress.api_base, bot_token, "sendMessage"))
+        .json(&send_payload)
         .timeout(Duration::from_secs(10))
         .send()
         .await
@@ -10031,16 +10179,19 @@ async fn main() {
     let repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     let start_time = Instant::now();
-    let progress = Arc::new(TelegramProgress::new(
-        args.bot_token.clone(),
-        args.chat_id.clone(),
-        &args.status_msg_id,
-        args.title.clone(),
-        args.label.clone(),
-        &args.format,
-        numeric_job_id,
-        &args.lang,
-    ));
+    let progress = Arc::new(
+        TelegramProgress::new(
+            args.bot_token.clone(),
+            args.chat_id.clone(),
+            &args.status_msg_id,
+            args.title.clone(),
+            args.label.clone(),
+            &args.format,
+            numeric_job_id,
+            &args.lang,
+        )
+        .with_api_base(args.api_base.clone()),
+    );
 
     let client = Client::builder()
         .pool_max_idle_per_host(40)
@@ -12982,5 +13133,34 @@ mod tests {
             effective_image_referer("https://mg-v1.mgread.io/855/98/01.jpg", "https://example.com/"),
             "https://mgread.io/"
         );
+    }
+
+    #[test]
+    fn test_bale_api_helpers_and_markdown() {
+        assert_eq!(
+            bot_api_url("https://tapi.bale.ai/", "tok", "sendDocument"),
+            "https://tapi.bale.ai/bottok/sendDocument"
+        );
+        assert!(is_bale_api_base("https://tapi.bale.ai"));
+        assert!(!is_bale_api_base("https://api.telegram.org"));
+        assert_eq!(
+            html_to_bale_markdown(
+                "<tg-emoji emoji-id=\"1\">🎁</tg-emoji> <b>Ready &amp; Done</b>\n<i>Format: <code>CBZ</code></i>\n<a href=\"https://gofile.io/d/abc\"><b>Link</b></a>"
+            ),
+            "🎁 *Ready & Done*\n_Format: CBZ_\n[Link](https://gofile.io/d/abc)"
+        );
+        let kb = json!({
+            "inline_keyboard": [[{
+                "text": "Menu",
+                "icon_custom_emoji_id": "123",
+                "style": "primary",
+                "callback_data": "p:home"
+            }]]
+        });
+        let clean = sanitize_markup_for_bale(&kb);
+        assert_eq!(clean["inline_keyboard"][0][0]["text"], "Menu");
+        assert_eq!(clean["inline_keyboard"][0][0]["callback_data"], "p:home");
+        assert!(clean["inline_keyboard"][0][0].get("icon_custom_emoji_id").is_none());
+        assert!(clean["inline_keyboard"][0][0].get("style").is_none());
     }
 }

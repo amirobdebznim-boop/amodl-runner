@@ -58,9 +58,14 @@ on:
         required: false
         default: 'ch_title'
         type: string
+      platform:
+        description: 'Target bot platform (telegram or bale)'
+        required: false
+        default: 'telegram'
+        type: string
 
 concurrency:
-  group: download-${{ inputs.chat_id }}-${{ inputs.job_id }}
+  group: download-${{ inputs.platform || 'telegram' }}-${{ inputs.chat_id }}-${{ inputs.job_id }}
   cancel-in-progress: false
 
 jobs:
@@ -108,7 +113,11 @@ jobs:
 
       - name: Run downloader
         env:
+          PLATFORM: ${{ inputs.platform || 'telegram' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          BALE_BOT_TOKEN: ${{ secrets.BALE_BOT_TOKEN }}
+          BOT_API_BASE: ${{ inputs.platform == 'bale' && 'https://tapi.bale.ai' || 'https://api.telegram.org' }}
+          WORKER_BASE_URL: ${{ inputs.platform == 'bale' && 'https://amodl-bale-worker.ab0li-4zmmali.workers.dev' || 'https://amodl-telegram-worker.ab0li-4zmmali.workers.dev' }}
           GOFILE_API_TOKEN: ${{ secrets.GOFILE_API_TOKEN }}
           AMODL_CALLBACK_MARKER_DIR: ${{ runner.temp }}/amodl_cb_markers
           DOWNLOAD_CHAT_ID: ${{ inputs.chat_id }}
@@ -123,6 +132,9 @@ jobs:
           DOWNLOAD_LANG: ${{ inputs.lang }}
           DOWNLOAD_FILENAME_FORMAT: ${{ inputs.filename_format }}
         run: |
+          if [ "$PLATFORM" = "bale" ]; then
+            export TELEGRAM_BOT_TOKEN="$BALE_BOT_TOKEN"
+          fi
           mkdir -p "$AMODL_CALLBACK_MARKER_DIR"
           LANG_ARG="${DOWNLOAD_LANG:-fa}"
           FILENAME_FMT_ARG="${DOWNLOAD_FILENAME_FORMAT:-ch_title}"
@@ -145,7 +157,7 @@ jobs:
                 --delivery-mode "$DOWNLOAD_DELIVERY_MODE" \
                 --lang "$LANG_ARG" \
                 --filename-format "$FILENAME_FMT_ARG" \
-                --callback-url "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/download-callback" < /dev/null || echo "Batch item $LABEL ($JID) finished with non-zero exit code"
+                --callback-url "${WORKER_BASE_URL}/api/download-callback" < /dev/null || echo "Batch item $LABEL ($JID) finished with non-zero exit code"
             done
           else
             ./bin/telegram_downloader \
@@ -159,23 +171,29 @@ jobs:
               --delivery-mode "$DOWNLOAD_DELIVERY_MODE" \
               --lang "$LANG_ARG" \
               --filename-format "$FILENAME_FMT_ARG" \
-              --callback-url "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/download-callback"
+              --callback-url "${WORKER_BASE_URL}/api/download-callback"
           fi
 
       - name: Failure fallback reporter
         if: failure()
         env:
+          PLATFORM: ${{ inputs.platform || 'telegram' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          BALE_BOT_TOKEN: ${{ secrets.BALE_BOT_TOKEN }}
+          WORKER_BASE_URL: ${{ inputs.platform == 'bale' && 'https://amodl-bale-worker.ab0li-4zmmali.workers.dev' || 'https://amodl-telegram-worker.ab0li-4zmmali.workers.dev' }}
           AMODL_CALLBACK_MARKER_DIR: ${{ runner.temp }}/amodl_cb_markers
           DOWNLOAD_JOB_ID: ${{ inputs.job_id }}
           DOWNLOAD_BATCH_JSON: ${{ inputs.batch_json }}
         run: |
+          if [ "$PLATFORM" = "bale" ]; then
+            export TELEGRAM_BOT_TOKEN="$BALE_BOT_TOKEN"
+          fi
           if [ -n "$DOWNLOAD_BATCH_JSON" ] && [ "$DOWNLOAD_BATCH_JSON" != "[]" ]; then
             echo "$DOWNLOAD_BATCH_JSON" | jq -c '.[]' | while read -r item; do
               JID=$(echo "$item" | jq -r '.job_id')
               MARKER="$AMODL_CALLBACK_MARKER_DIR/amodl_cb_sent_${JID}.marker"
               if [ -n "$JID" ] && [ "$JID" != "0" ] && [ ! -f "$MARKER" ]; then
-                curl -s -X POST "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/download-callback" \
+                curl -s -X POST "${WORKER_BASE_URL}/api/download-callback" \
                   -H "Content-Type: application/json" \
                   -H "Authorization: Bearer $TELEGRAM_BOT_TOKEN" \
                   -d "{\"job_id\": $JID, \"status\": \"failed\", \"error_msg\": \"خطا در اجرای رانر گیت‌هاب (Workflow Failure)\"}" || true
@@ -184,7 +202,7 @@ jobs:
           elif [ -n "$DOWNLOAD_JOB_ID" ] && [ "$DOWNLOAD_JOB_ID" != "0" ]; then
             MARKER="$AMODL_CALLBACK_MARKER_DIR/amodl_cb_sent_${DOWNLOAD_JOB_ID}.marker"
             if [ ! -f "$MARKER" ]; then
-              curl -s -X POST "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev/api/download-callback" \
+              curl -s -X POST "${WORKER_BASE_URL}/api/download-callback" \
                 -H "Content-Type: application/json" \
                 -H "Authorization: Bearer $TELEGRAM_BOT_TOKEN" \
                 -d "{\"job_id\": $DOWNLOAD_JOB_ID, \"status\": \"failed\", \"error_msg\": \"خطا در اجرای رانر گیت‌هاب (Workflow Failure)\"}" || true

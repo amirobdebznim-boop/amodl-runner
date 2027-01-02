@@ -33,8 +33,38 @@ DEFAULT_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 DEFAULT_WORKER_BASE = "https://amodl-telegram-worker.ab0li-4zmmali.workers.dev"
-TG_API_BASE = "https://api.telegram.org/bot"
+PLATFORM = (os.environ.get("PLATFORM") or "telegram").strip().lower()
+IS_BALE = PLATFORM == "bale"
+_RAW_API_BASE = (os.environ.get("BOT_API_BASE") or ("https://tapi.bale.ai" if IS_BALE else "https://api.telegram.org")).strip().rstrip("/")
+TG_API_BASE = f"{_RAW_API_BASE}/bot" if not _RAW_API_BASE.endswith("/bot") else _RAW_API_BASE
 BOT_API_MAX_BYTES = int(49.5 * 1024 * 1024)
+
+
+def html_to_bale_markdown(text: str) -> str:
+    if not text:
+        return ""
+    out = re.sub(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", r"\1", text, flags=re.IGNORECASE | re.DOTALL)
+    out = re.sub(r"</?code\b[^>]*>", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>", lambda m: f"*{m.group(1).strip()}*" if m.group(1).strip() else m.group(1), out, flags=re.IGNORECASE | re.DOTALL)
+    out = re.sub(r"<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>", lambda m: f"_{m.group(1).strip()}_" if m.group(1).strip() else m.group(1), out, flags=re.IGNORECASE | re.DOTALL)
+    out = re.sub(r"</?[a-zA-Z][^>]*>", "", out)
+    return html.unescape(out)
+
+
+def format_bot_text(text: str) -> str:
+    return html_to_bale_markdown(text) if IS_BALE else text
+
+
+def format_bot_markup(markup: dict[str, Any]) -> dict[str, Any]:
+    if not IS_BALE or "inline_keyboard" not in markup:
+        return markup
+    clean_rows = []
+    for row in markup["inline_keyboard"]:
+        clean_rows.append([
+            {k: v for k, v in btn.items() if k in ("text", "callback_data", "url")}
+            for btn in row
+        ])
+    return {"inline_keyboard": clean_rows}
 DEFAULT_MAX_BYTES = 150 * 1024 * 1024
 MAX_EXPANDED_FILES = 150
 MAX_FOLDER_DEPTH = 6
@@ -703,9 +733,16 @@ class TelegramProgress:
                 self._event.clear()
             if text and self.status_msg_id:
                 try:
+                    payload: dict[str, Any] = {
+                        "chat_id": self.chat_id,
+                        "message_id": self.status_msg_id,
+                        "text": format_bot_text(text),
+                    }
+                    if not IS_BALE:
+                        payload["parse_mode"] = "HTML"
                     self._session.post(
                         f"{TG_API_BASE}{self.bot_token}/editMessageText",
-                        json={"chat_id": self.chat_id, "message_id": self.status_msg_id, "text": text, "parse_mode": "HTML"},
+                        json=payload,
                         timeout=6,
                     )
                 except Exception:
@@ -764,7 +801,7 @@ class TelegramProgress:
 
     def show_error(self, message: str) -> None:
         self._stop_worker()
-        kb = {
+        kb = format_bot_markup({
             "inline_keyboard": [[
                 {
                     "text": "Main Menu" if self.is_en else "منوی اصلی",
@@ -772,19 +809,21 @@ class TelegramProgress:
                     "callback_data": "p:home",
                 }
             ]]
-        }
-        body = f"❌ <b>{html.escape(message)}</b>"
+        })
+        body = format_bot_text(f"❌ <b>{html.escape(message)}</b>")
         if self.status_msg_id:
             try:
+                edit_payload: dict[str, Any] = {
+                    "chat_id": self.chat_id,
+                    "message_id": self.status_msg_id,
+                    "text": body,
+                    "reply_markup": kb,
+                }
+                if not IS_BALE:
+                    edit_payload["parse_mode"] = "HTML"
                 r = self._session.post(
                     f"{TG_API_BASE}{self.bot_token}/editMessageText",
-                    json={
-                        "chat_id": self.chat_id,
-                        "message_id": self.status_msg_id,
-                        "text": body,
-                        "parse_mode": "HTML",
-                        "reply_markup": kb,
-                    },
+                    json=edit_payload,
                     timeout=10,
                 )
                 if r.ok:
@@ -792,9 +831,12 @@ class TelegramProgress:
             except Exception:
                 pass
         try:
+            send_payload: dict[str, Any] = {"chat_id": self.chat_id, "text": body, "reply_markup": kb}
+            if not IS_BALE:
+                send_payload["parse_mode"] = "HTML"
             self._session.post(
                 f"{TG_API_BASE}{self.bot_token}/sendMessage",
-                json={"chat_id": self.chat_id, "text": body, "parse_mode": "HTML", "reply_markup": kb},
+                json=send_payload,
                 timeout=10,
             )
         except Exception:
@@ -834,14 +876,16 @@ def send_via_bot_api(
     for attempt in range(3):
         try:
             with file_path.open("rb") as fh:
+                form_data: dict[str, str] = {
+                    "chat_id": str(chat_id),
+                    "caption": format_bot_text(caption),
+                    "reply_markup": json.dumps(format_bot_markup(reply_markup)),
+                }
+                if not IS_BALE:
+                    form_data["parse_mode"] = "HTML"
                 resp = requests.post(
                     f"{TG_API_BASE}{bot_token}/sendDocument",
-                    data={
-                        "chat_id": str(chat_id),
-                        "caption": caption,
-                        "parse_mode": "HTML",
-                        "reply_markup": json.dumps(reply_markup),
-                    },
+                    data=form_data,
                     files={"document": (file_path.name, fh, "application/octet-stream")},
                     timeout=(15, 180),
                 )
@@ -1111,7 +1155,9 @@ def deliver_file(
 
     if file_size <= BOT_API_MAX_BYTES:
         progress.update(
-            "🚀 Sending file to Telegram..." if is_en else "🚀 در حال ارسال فایل به تلگرام...",
+            ("🚀 Sending file to Bale..." if IS_BALE else "🚀 Sending file to Telegram...")
+            if is_en
+            else ("🚀 در حال ارسال فایل به بله..." if IS_BALE else "🚀 در حال ارسال فایل به تلگرام..."),
             80,
             force=True,
         )
@@ -1122,9 +1168,15 @@ def deliver_file(
             return msg_id, file_id, False
         except Exception as exc:
             print(f"[Drive] Primary upload failed ({type(exc).__name__}), trying backup upload", flush=True)
+    elif IS_BALE:
+        raise DriveUserError(
+            "too_large",
+            f"حجم فایل ({size_str}) از سقف ارسال مستقیم در بله (۴۹ مگابایت) بیشتر است.",
+            f"File size ({size_str}) exceeds Bale's 49 MB direct upload limit.",
+        )
 
     # Direct high-speed upload for >49.5 MB files AND backup if Bot API had a transient connection error
-    if api_id and api_hash:
+    if not IS_BALE and api_id and api_hash:
         progress.update(
             "🚀 Uploading file to Telegram..." if is_en else "🚀 در حال ارسال فایل به تلگرام...",
             62,
@@ -1158,8 +1210,12 @@ def deliver_file(
 
     raise DriveUserError(
         "upload_failed",
-        "ارسال فایل به تلگرام با خطای موقت شبکه مواجه شد. لطفاً دوباره امتحان کنید.",
-        "Sending file to Telegram hit a temporary network error. Please try again.",
+        "ارسال فایل به بله با خطای موقت شبکه مواجه شد. لطفاً دوباره امتحان کنید."
+        if IS_BALE
+        else "ارسال فایل به تلگرام با خطای موقت شبکه مواجه شد. لطفاً دوباره امتحان کنید.",
+        "Sending file to Bale hit a temporary network error. Please try again."
+        if IS_BALE
+        else "Sending file to Telegram hit a temporary network error. Please try again.",
     )
 
 
@@ -1279,7 +1335,8 @@ def main() -> int:
     archive_name = sanitize_filename(str(payload.get("archive_name") or f"{title}.zip"), "drive_archive.zip")
     if not archive_name.lower().endswith(".zip"):
         archive_name += ".zip"
-    max_bytes = min(int(payload.get("max_bytes") or DEFAULT_MAX_BYTES), DEFAULT_MAX_BYTES)
+    platform_max = BOT_API_MAX_BYTES if IS_BALE else DEFAULT_MAX_BYTES
+    max_bytes = min(int(payload.get("max_bytes") or platform_max), platform_max)
     raw_items = payload.get("items") or []
 
     progress = TelegramProgress(bot_token, chat_id, status_msg_id, title, is_en)
